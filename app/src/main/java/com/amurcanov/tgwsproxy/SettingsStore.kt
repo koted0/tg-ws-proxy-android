@@ -21,7 +21,7 @@ class SettingsStore(private val context: Context) {
         const val DEFAULT_DIRECT_DC4_IP = "149.154.167.220"
         private const val LEGACY_DIRECT_DC_IP = "149.154.167.220"
         const val DEFAULT_LOG_SHOW_INFO = true
-        const val DEFAULT_LOG_SHOW_ERROR = false
+        const val DEFAULT_LOG_SHOW_ERROR = true
     }
 
     private object Keys {
@@ -39,7 +39,9 @@ class SettingsStore(private val context: Context) {
         val CFPROXY_ENABLED = booleanPreferencesKey("cfproxy_enabled")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
+        val CF_WORKER_DOMAINS = stringPreferencesKey("cf_worker_domains")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
+        val CF_H2_MEDIA = booleanPreferencesKey("cf_h2_media")
         val SECRET_KEY = stringPreferencesKey("secret_key")
         val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
         val LOG_SHOW_INFO = booleanPreferencesKey("log_show_info")
@@ -85,7 +87,9 @@ class SettingsStore(private val context: Context) {
     val cfproxyEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CFPROXY_ENABLED] ?: true }
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
+    val cfWorkerDomains: Flow<String> = context.dataStore.data.map { it[Keys.CF_WORKER_DOMAINS] ?: "" }
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_START_ON_BOOT] ?: false }
+    val cfH2Media: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_H2_MEDIA] ?: true }
     val secretKey: Flow<String> = context.dataStore.data.map { it[Keys.SECRET_KEY] ?: "" }
 
     val logShowDebug: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_DEBUG] ?: false }
@@ -105,6 +109,15 @@ class SettingsStore(private val context: Context) {
     val updateDialogLastActionVersion: Flow<String> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION_VERSION] ?: "" }
     val updateDialogLastAction: Flow<String> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION] ?: "" }
     val updateDialogLastActionAt: Flow<Long> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION_AT] ?: 0L }
+
+    /** Свои домены CF proxy и домены Cloudflare Worker (списки через запятую). */
+    suspend fun saveCfDomains(customDomain: String, workerDomains: String) {
+        context.dataStore.edit {
+            it[Keys.CUSTOM_CF_DOMAIN] = customDomain
+            it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = customDomain.isNotBlank()
+            it[Keys.CF_WORKER_DOMAINS] = workerDomains
+        }
+    }
 
     suspend fun saveSecretKey(key: String) {
         context.dataStore.edit { it[Keys.SECRET_KEY] = key }
@@ -145,6 +158,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveAutoStartOnBoot(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_START_ON_BOOT] = enabled }
+    }
+
+    suspend fun saveCfH2Media(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.CF_H2_MEDIA] = enabled }
     }
 
     suspend fun saveUpdatePostpone(version: String, until: Long) {

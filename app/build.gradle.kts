@@ -12,8 +12,14 @@ android {
     defaultConfig {
         applicationId = "com.amurcanov.tgwsproxy"
         targetSdk = 35
-        versionCode = 123
-        versionName = "1.2.3"
+        versionCode = 152
+        versionName = "1.5.2"
+
+        // Откуда приложение проверяет обновления и куда ведут ссылки
+        // "Репозиторий"/"Issues" в разделе "Информация".
+        buildConfigField("String", "GITHUB_REPO", "\"koted0/tg-ws-proxy-android\"")
+        // Версия Flowseal/tg-ws-proxy, с которой синхронизировано Rust-ядро.
+        buildConfigField("String", "UPSTREAM_VERSION", "\"1.12.0\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -100,6 +106,9 @@ android {
                 signingConfig = signingConfigs.getByName("release")
                 println("✅ Signing config applied: ${resolvedFile.absolutePath}")
             } else {
+                // Без keystore подписываем debug-ключом: неподписанный APK
+                // Android установить не даст.
+                signingConfig = signingConfigs.getByName("debug")
                 println("⚠️ WARNING: Keystore not found, using debug signing")
                 println("   Looked for: ${resolvedFile?.absolutePath ?: keyFile}")
             }
@@ -119,11 +128,7 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
-    sourceSets {
-        getByName("main") {
-            jniLibs.srcDirs("src/main/jniLibs")
-        }
-    }
+    // Нативные библиотеки лежат в стандартном src/main/jniLibs (build_so.sh / CI).
 }
 
 dependencies {
@@ -140,9 +145,6 @@ dependencies {
     // DataStore for persistent settings
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
-    // JNA for easy C-shared library calls
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
     debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.appcompat:appcompat:1.6.1")
 }

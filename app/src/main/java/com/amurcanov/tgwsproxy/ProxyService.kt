@@ -5,14 +5,21 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
+import android.os.SystemClock
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +31,14 @@ import java.net.ServerSocket
 class ProxyService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var screenReceiver: BroadcastReceiver? = null
+    @Volatile
+    private var screenOn = true
+    @Volatile
+    private var lastWakeAtMs = 0L
     private var statsJob: Job? = null
     private var restartJob: Job? = null
     private var lastNotificationContent: String = ""
@@ -31,6 +46,8 @@ class ProxyService : Service() {
     private var notificationStartedAtMs: Long = 0L
     @Volatile
     private var stopInProgress = false
+    // Ядро остановлено штатно (stopProxy дождался завершения).
+    @Volatile private var nativeStopDone = false
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // Saved intent extras for restart on kill / onTaskRemoved
@@ -42,6 +59,8 @@ class ProxyService : Service() {
     private var lastCfPriority: Boolean = true
     private var lastCfDomain: String = ""
     private var lastSecretKey: String = ""
+    private var lastCfWorkerDomains: String = ""
+    private var lastCfH2Media: Boolean = true
 
     companion object {
         const val ACTION_START = "com.amurcanov.tgwsproxy.START"
@@ -55,6 +74,8 @@ class ProxyService : Service() {
         const val EXTRA_CFPROXY_PRIORITY = "EXTRA_CFPROXY_PRIORITY"
         const val EXTRA_CFPROXY_DOMAIN = "EXTRA_CFPROXY_DOMAIN"
         const val EXTRA_SECRET_KEY = "EXTRA_SECRET_KEY"
+        const val EXTRA_CF_WORKER_DOMAINS = "EXTRA_CF_WORKER_DOMAINS"
+        const val EXTRA_CF_H2_MEDIA = "EXTRA_CF_H2_MEDIA"
         
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "TG_WS_Proxy_Service_v4"
@@ -64,9 +85,11 @@ class ProxyService : Service() {
         private const val WAKELOCK_TIMEOUT_MS = 30L * 60 * 1000
         private const val WAKELOCK_REFRESH_MS = 25L * 60 * 1000
 
-        // Stats/notification update interval
-        private const val STATS_UPDATE_MS = 3_000L
-        private const val NOTIFICATION_MIN_UPDATE_MS = 3_000L
+        // Stats/notification update interval: реже — меньше пробуждений
+        // системы ради текста уведомления (при выключенном экране не опрашиваем).
+        private const val STATS_UPDATE_MS = 10_000L
+        private const val NOTIFICATION_MIN_UPDATE_MS = 15_000L
+        private const val WAKE_MIN_INTERVAL_MS = 5_000L
         private const val NATIVE_STOP_WAIT_MS = 3_000L
 
         private val _isRunning = MutableStateFlow(false)
@@ -83,7 +106,6 @@ class ProxyService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                LogManager.clearLogs()
                 val bindIp = intent.getStringExtra(EXTRA_BIND_IP) ?: "127.0.0.1"
                 val port = intent.getIntExtra(EXTRA_PORT, 1443)
                 val ips = intent.getStringExtra(EXTRA_IPS) ?: ""
@@ -92,7 +114,15 @@ class ProxyService : Service() {
                 val cfPriority = intent.getBooleanExtra(EXTRA_CFPROXY_PRIORITY, true)
                 val cfDomain = intent.getStringExtra(EXTRA_CFPROXY_DOMAIN) ?: ""
                 val secretKey = intent.getStringExtra(EXTRA_SECRET_KEY) ?: ""
-                startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey)
+                val cfWorkerDomains = intent.getStringExtra(EXTRA_CF_WORKER_DOMAINS) ?: ""
+                val cfH2Media = intent.getBooleanExtra(EXTRA_CF_H2_MEDIA, true)
+                logEvent(
+                    Log.INFO,
+                    "start: port=$port mode=${if (cfEnabled) "CF" else "direct"} pool=$poolSize " +
+                        "h2=$cfH2Media dc=${ips.ifEmpty { "-" }} worker=${cfWorkerDomains.isNotEmpty()} " +
+                        "android=${Build.VERSION.SDK_INT} ${Build.MANUFACTURER} ${Build.MODEL}"
+                )
+                startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, cfWorkerDomains, cfH2Media)
             }
             ACTION_STOP -> {
                 stopProxy()
@@ -104,8 +134,8 @@ class ProxyService : Service() {
                 // Service restarted by system after being killed (START_REDELIVER_INTENT)
                 // If we had saved params, try to restart
                 if (lastPort > 0 && lastSecretKey.isNotEmpty()) {
-                    Log.w(TAG, "Service restarted by system, re-starting proxy")
-                    startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey)
+                    logEvent(Log.WARN, "service restarted by the system, starting the proxy again")
+                    startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastCfWorkerDomains, lastCfH2Media)
                 } else {
                     stopSelf()
                 }
@@ -132,7 +162,8 @@ class ProxyService : Service() {
 
     private fun startProxy(bindIp: String, port: Int, ips: String, poolSize: Int = 4,
                            cfEnabled: Boolean = true, cfPriority: Boolean = true,
-                           cfDomain: String = "", secretKey: String = "") {
+                           cfDomain: String = "", secretKey: String = "",
+                           cfWorkerDomains: String = "", cfH2Media: Boolean = true) {
         if (_isRunning.value || stopInProgress) return
         _isVerifiedRunning.value = false
 
@@ -145,6 +176,8 @@ class ProxyService : Service() {
         lastCfPriority = cfPriority
         lastCfDomain = cfDomain
         lastSecretKey = secretKey
+        lastCfWorkerDomains = cfWorkerDomains
+        lastCfH2Media = cfH2Media
         notificationStartedAtMs = System.currentTimeMillis()
         lastNotificationContent = getString(R.string.notification_starting)
         lastNotificationAtMs = notificationStartedAtMs
@@ -162,11 +195,27 @@ class ProxyService : Service() {
 
         acquireWakeLock()
         stopInProgress = false
+        nativeStopDone = false
         
         // Start Go proxy in a separate thread with error handling
         Thread({
-            val canObtainPort = isPortAvailable(bindIp, port)
+            var canObtainPort = isPortAvailable(bindIp, port)
             if (!canObtainPort) {
+                // Порт может держать наше же ядро, пережившее сервис (система
+                // уничтожила сервис, но не процесс). Останавливаем его и
+                // проверяем ещё раз; чужой процесс на порту так не тронем.
+                try {
+                    if (NativeProxy.stopProxy() == 0) {
+                        logEvent(Log.WARN, "port $port was held by a leftover proxy core; stopped it")
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "stopProxy before start failed", e)
+                }
+                Thread.sleep(200)
+                canObtainPort = isPortAvailable(bindIp, port)
+            }
+            if (!canObtainPort) {
+                logEvent(Log.ERROR, "port $port is busy (another app or proxy is using it)")
                 val str = getString(R.string.port_is_not_available, port)
                 serviceScope.launch(Dispatchers.Main) {
                     Toast.makeText(this@ProxyService, str, Toast.LENGTH_SHORT).show()
@@ -180,10 +229,29 @@ class ProxyService : Service() {
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
-                val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)
-                if (result == 0) {
+                NativeProxy.setCfWorkerDomains(cfWorkerDomains)
+                // Медиа через CF по HTTP/2, как в оригинале (выключатель — в настройках).
+                NativeProxy.setCfH2Media(cfH2Media)
+                // CF proxy/worker сами переключаются TLS(443) <-> HTTP(80) после таймаутов.
+                NativeProxy.setDisableSecure(false)
+                // DEBUG-строки ядра в интерфейсе не показываются — не тратим на них CPU.
+                var result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 0)
+                if (result == -1) {
+                    // Ядро уже запущено (осталось от прошлого сервиса) — перезапуск
+                    // с текущими настройками.
+                    logEvent(Log.WARN, "proxy core was already running; restarting it")
+                    NativeProxy.stopProxy()
+                    result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 0)
+                }
+                if (result == 0 && stopInProgress) {
+                    // Остановку нажали, пока ядро запускалось: не оставляем его
+                    // работать без сервиса (иначе порт останется занятым).
+                    logEvent(Log.WARN, "stop was requested while starting; proxy core stopped")
+                    NativeProxy.stopProxy()
+                } else if (result == 0) {
                     serviceScope.launch {
                         if (!stopInProgress) {
+                            registerSystemCallbacks()
                             updateRunningState(true)
                             _isVerifiedRunning.value = true
                             updateNotification(getString(R.string.notification_running), force = true)
@@ -191,7 +259,7 @@ class ProxyService : Service() {
                         }
                     }
                 } else {
-                    Log.e(TAG, "StartProxy returned error code: $result")
+                    logEvent(Log.ERROR, "start failed: proxy core returned $result")
                     serviceScope.launch {
                         updateNotification(getString(R.string.notification_start_error_code, result), force = true)
                         delay(3000.milliseconds)
@@ -199,7 +267,8 @@ class ProxyService : Service() {
                     }
                 }
             } catch (e: Throwable) {
-                Log.e(TAG, "Failed to start proxy via JNA", e)
+                Log.e(TAG, "Failed to start proxy", e)
+                logEvent(Log.ERROR, "start failed: ${e.javaClass.simpleName}: ${e.message}")
                 serviceScope.launch {
                     updateNotification(getString(R.string.notification_error, e.message ?: ""), force = true)
                     delay(3000.milliseconds)
@@ -225,7 +294,7 @@ class ProxyService : Service() {
 
             while (isActive) {
                 delay(STATS_UPDATE_MS.milliseconds)
-                if (_isRunning.value && !stopInProgress) {
+                if (_isRunning.value && !stopInProgress && screenOn) {
                     try {
                         val rawStats = NativeProxy.getStats() ?: continue
                         val upRaw = extractStat(rawStats, "up=")
@@ -288,7 +357,9 @@ class ProxyService : Service() {
                 cfEnabled = lastCfEnabled,
                 cfPriority = lastCfPriority,
                 cfDomain = lastCfDomain,
-                secretKey = lastSecretKey
+                secretKey = lastSecretKey,
+                cfWorkerDomains = lastCfWorkerDomains,
+                cfH2Media = lastCfH2Media
             )
         }
     }
@@ -322,6 +393,8 @@ class ProxyService : Service() {
     private fun stopProxy() {
         if (stopInProgress) return
         stopInProgress = true
+        logEvent(Log.INFO, "stop requested")
+        unregisterSystemCallbacks()
         restartJob?.cancel()
         restartJob = null
         statsJob?.cancel()
@@ -360,9 +433,10 @@ class ProxyService : Service() {
             completed.await()
             true
         } ?: false
+        nativeStopDone = finished
 
         if (!finished) {
-            Log.w(TAG, "Native stop is still running after ${NATIVE_STOP_WAIT_MS}ms during $reason")
+            logEvent(Log.WARN, "proxy core is still stopping after ${NATIVE_STOP_WAIT_MS} ms ($reason)")
         }
         return finished
     }
@@ -374,9 +448,129 @@ class ProxyService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         if (_isRunning.value) {
-            Log.w(TAG, "onTaskRemoved: proxy is running, service stays alive")
+            logEvent(Log.INFO, "app removed from recents; the proxy keeps running")
             // The service continues because stopWithTask=false in manifest
             // No action needed — the service keeps running.
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Сеть и экран. При выключенном экране сеть часто пропадает или
+    // переключается (Doze, засыпание Wi-Fi, LTE); ядро должно об этом знать,
+    // иначе копит паузы маршрутов и после разблокировки не подключается.
+    // ---------------------------------------------------------------------
+
+    /** Событие сервиса: в logcat и в общий лог ядра (виден в приложении и в отчёте). */
+    private fun logEvent(priority: Int, msg: String) {
+        Log.println(priority, TAG, msg)
+        try {
+            NativeProxy.log(priority, msg)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun nativeCall(name: String, block: () -> Unit) {
+        serviceScope.launch {
+            try {
+                block()
+            } catch (e: Throwable) {
+                Log.w(TAG, "$name failed", e)
+            }
+        }
+    }
+
+    private fun registerSystemCallbacks() {
+        registerNetworkCallback()
+        registerScreenReceiver()
+    }
+
+    private fun unregisterSystemCallbacks() {
+        networkCallback?.let { cb ->
+            try {
+                (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
+        screenReceiver?.let { r ->
+            try {
+                unregisterReceiver(r)
+            } catch (_: Exception) {
+            }
+        }
+        screenReceiver = null
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            @Volatile
+            private var current: Network? = null
+            // Последняя сеть, через которую работали (не сбрасывается при onLost).
+            @Volatile
+            private var last: Network? = null
+
+            override fun onAvailable(network: Network) {
+                val prev = last
+                current = network
+                last = network
+                if (prev != null && prev != network) {
+                    // Wi-Fi <-> LTE: сокеты старой сети мертвы.
+                    logEvent(Log.INFO, "network: default network changed")
+                    nativeCall("networkChanged") { NativeProxy.networkChanged() }
+                } else {
+                    nativeCall("setNetworkAvailable") { NativeProxy.setNetworkAvailable(true) }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                // При смене Wi-Fi -> LTE onLost(Wi-Fi) может прийти уже после
+                // onAvailable(LTE) — «сети нет» только если пропала текущая.
+                if (network == current) {
+                    current = null
+                    logEvent(Log.WARN, "network: lost")
+                    nativeCall("setNetworkAvailable") { NativeProxy.setNetworkAvailable(false) }
+                }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (e: Exception) {
+            Log.w(TAG, "registerDefaultNetworkCallback failed", e)
+        }
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> screenOn = false
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        screenOn = true
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastWakeAtMs >= WAKE_MIN_INTERVAL_MS) {
+                            lastWakeAtMs = now
+                            // Снять паузы, накопленные за время сна, и прогреть пул —
+                            // Telegram подключится сразу после разблокировки.
+                            nativeCall("wake") { NativeProxy.wake() }
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        try {
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "registerReceiver(screen) failed", e)
         }
     }
 
@@ -501,6 +695,23 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        // Сервис могли уничтожить в обход stopProxy (прошивка, система): ядро
+        // в процессе продолжило бы держать порт без сервиса. Остановка
+        // идемпотентна — если ядро уже остановлено, это no-op.
+        if (!nativeStopDone) {
+            logEvent(Log.WARN, "service destroyed without a stop (system or firmware); stopping the proxy core")
+            Thread({
+                try {
+                    NativeProxy.stopProxy()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "StopProxy in onDestroy failed", e)
+                }
+            }, "ProxyStop-destroy").apply {
+                isDaemon = true
+                start()
+            }
+        }
+        unregisterSystemCallbacks()
         restartJob?.cancel()
         restartJob = null
         statsJob?.cancel()

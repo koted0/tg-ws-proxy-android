@@ -31,9 +31,15 @@ object ProxyController {
         val cfEnabled = settingsStore.cfproxyEnabled.first()
         val customCfDomainEnabled = settingsStore.customCfDomainEnabled.first()
         val customCfDomain = settingsStore.customCfDomain.first().trim()
+        val cfWorkerDomains = settingsStore.cfWorkerDomains.first().trim()
+        val cfH2Media = settingsStore.cfH2Media.first()
         val secretKey = ensureSecretKey(settingsStore)
 
         val parsedIps = buildList {
+            // Авто (CF): весь трафик через Cloudflare, прямые маршруты не задаются.
+            // В 1.5.0 здесь пробовались прямые DC2/DC4 первыми, но в сетях, где
+            // прямое соединение к Telegram устанавливается, а затем тормозится,
+            // это ломало подключение — вернулось поведение 1.4.0.
             if (!isDcAuto) {
                 appendDc(1, settingsStore.dc1.first())
                 appendDc(2, settingsStore.dc2.first())
@@ -67,6 +73,8 @@ object ProxyController {
                     ProxyService.EXTRA_CFPROXY_DOMAIN,
                     if (customCfDomainEnabled && cfEnabled) customCfDomain else ""
                 )
+                putExtra(ProxyService.EXTRA_CF_WORKER_DOMAINS, cfWorkerDomains)
+                putExtra(ProxyService.EXTRA_CF_H2_MEDIA, cfH2Media)
                 putExtra(ProxyService.EXTRA_SECRET_KEY, secretKey)
             }
         )
