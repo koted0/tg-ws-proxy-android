@@ -167,7 +167,7 @@ fun InfoTab(settingsStore: SettingsStore) {
             cfH2Media = savedCfH2Media,
             customCfDomainEnabled = savedCustomCfDomainEnabled,
             customCfDomain = savedCustomCfDomain,
-            logs = LogManager.logs.value,
+            logs = LogManager.snapshot(),
             stats = if (ProxyService.isRunning.value) {
                 runCatching { NativeProxy.getStats() }.getOrNull()
             } else {
@@ -1108,9 +1108,12 @@ private fun buildSupportReport(
         ""
     }
 
+    // Ошибки и предупреждения без повторов (последнее вхождение и сколько раз).
     val recentErrors = logs
-        .asReversed()
         .filter { it.priority >= 5 }
+        .groupBy { it.message }
+        .map { (_, same) -> same.last().copy(count = same.size) }
+        .sortedByDescending { it.timeMs }
         .take(10)
 
     val errorsBlock = if (recentErrors.isEmpty()) {
@@ -1127,8 +1130,10 @@ private fun buildSupportReport(
     }
 
     val levelTag = { p: Int -> when (p) { 6 -> "E"; 5 -> "W"; 3 -> "D"; else -> "I" } }
-    val recentLines = logs.takeLast(60).joinToString("\n") { entry ->
-        "${levelTag(entry.priority)} ${entry.message}${if (entry.count > 1) " (x${entry.count})" else ""}"
+    val timeFormat = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+    val recentLines = logs.takeLast(80).joinToString("\n") { entry ->
+        val time = if (entry.timeMs > 0) timeFormat.format(java.util.Date(entry.timeMs)) + " " else ""
+        "$time${levelTag(entry.priority)} ${entry.message}${if (entry.count > 1) " (x${entry.count})" else ""}"
     }.ifBlank { context.getString(R.string.none_lower) }
 
     return buildString {

@@ -23,9 +23,9 @@ on:
         required: true
         default: false
       version:
-        description: 'Release tag (e.g. v1.5.1)'
+        description: 'Release tag (e.g. v1.5.2)'
         required: false
-        default: 'v1.5.1'
+        default: 'v1.5.2'
 
 permissions:
   contents: read

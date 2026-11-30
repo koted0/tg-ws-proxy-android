@@ -23,6 +23,8 @@ object NativeProxy {
     /** Полный секрет с префиксом (dd… или ee…+hex домена Fake TLS). */
     @JvmStatic external fun getSecretWithPrefix(): String?
     @JvmStatic external fun getStats(): String?
+    /** Строки лога ядра после seq: «seq\tunix_ms\tlevel\ttext» по строке. */
+    @JvmStatic external fun getLogsSince(since: Long): String?
 
     /** Сменилась сеть по умолчанию (Wi-Fi <-> LTE): закрыть старые сессии, сбросить паузы. */
     @JvmStatic external fun networkChanged(): Int
@@ -36,6 +38,7 @@ object NativeProxy {
     @JvmStatic private external fun nativeSetProxyProtocol(v: Int)
     @JvmStatic private external fun nativeSetVerbose(v: Int)
     @JvmStatic private external fun nativeSetCfH2Media(v: Int)
+    @JvmStatic private external fun nativeLog(priority: Int, msg: String)
     @JvmStatic private external fun nativeSetNetworkAvailable(v: Int)
 
     fun setCfProxyConfig(enabled: Boolean, priority: Boolean, userDomain: String) =
@@ -51,6 +54,14 @@ object NativeProxy {
     fun setVerbose(v: Boolean) = nativeSetVerbose(if (v) 1 else 0)
 
     fun setCfH2Media(v: Boolean) = nativeSetCfH2Media(if (v) 1 else 0)
+
+    /** Событие приложения в общий лог ядра (виден в приложении и в отчёте). */
+    fun log(priority: Int, msg: String) {
+        try {
+            nativeLog(priority, msg)
+        } catch (_: Throwable) {
+        }
+    }
 
     /** Есть ли сеть: пока её нет, ядро не записывает провалы в паузы маршрутов. */
     fun setNetworkAvailable(v: Boolean) = nativeSetNetworkAvailable(if (v) 1 else 0)

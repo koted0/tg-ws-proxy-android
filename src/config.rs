@@ -496,18 +496,17 @@ pub fn human_bytes(n: i64) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "android")]
-fn android_log_line(line: &str) {
+fn android_log_line(prio: i32, line: &str) {
     use std::ffi::CString;
     unsafe extern "C" {
         fn __android_log_print(prio: i32, tag: *const i8, fmt: *const i8, ...) -> i32;
     }
-    const ANDROID_LOG_INFO: i32 = 4;
     if let (Ok(tag), Ok(fmt), Ok(msg)) =
         (CString::new("TgWsProxy"), CString::new("%s"), CString::new(line))
     {
         unsafe {
             __android_log_print(
-                ANDROID_LOG_INFO,
+                prio,
                 tag.as_ptr() as *const i8,
                 fmt.as_ptr() as *const i8,
                 msg.as_ptr() as *const i8,
@@ -517,7 +516,7 @@ fn android_log_line(line: &str) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn android_log_line(_line: &str) {}
+fn android_log_line(_prio: i32, _line: &str) {}
 
 // Цензура доменов в логах — аналог DomainCensorFilter из proxy/utils.py:
 // telegram.org и *.telegram.org не маскируем, остальное частично маскируем.
@@ -594,20 +593,91 @@ fn mask_domain(domain: &str) -> String {
         .join(".")
 }
 
-fn emit(prefix: &str, msg: &str) {
-    let line = format!("{}{}", prefix, censor_domains(msg));
+// ---------------------------------------------------------------------------
+// Кольцевой буфер логов. Приложение читает логи отсюда (JNI getLogsSince),
+// а не через logcat: на части прошивок (HONOR/Huawei, некоторые Xiaomi)
+// logcat приложению ничего не отдаёт или записи сторонних приложений
+// отбрасываются, и экран логов оставался пустым.
+// ---------------------------------------------------------------------------
+
+const LOG_RING_CAP: usize = 600;
+
+struct LogLine {
+    seq: u64,
+    unix_ms: u64,
+    level: u8,
+    text: String,
+}
+
+#[derive(Default)]
+struct LogRing {
+    next_seq: u64,
+    lines: std::collections::VecDeque<LogLine>,
+}
+
+static LOG_RING: Lazy<parking_lot::Mutex<LogRing>> = Lazy::new(|| parking_lot::Mutex::new(LogRing::default()));
+
+fn ring_push(level: u8, text: &str) {
+    // Одна строка без табуляций; символы вне BMP заменяются: NewStringUTF
+    // ждёт modified UTF-8.
+    let text: String = text
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if (c as u32) > 0xFFFF => '?',
+            c => c,
+        })
+        .collect();
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut ring = LOG_RING.lock();
+    ring.next_seq += 1;
+    let seq = ring.next_seq;
+    if ring.lines.len() >= LOG_RING_CAP {
+        ring.lines.pop_front();
+    }
+    ring.lines.push_back(LogLine { seq, unix_ms, level, text });
+}
+
+/// Строки после `since` (не больше `max`): `seq\tunix_ms\tlevel\ttext\n`.
+/// level: 3 DEBUG, 4 INFO, 5 WARN, 6 ERROR.
+pub fn logs_since(since: u64, max: usize) -> String {
+    use std::fmt::Write;
+    let ring = LOG_RING.lock();
+    let start = ring.lines.partition_point(|l| l.seq <= since);
+    let mut out = String::new();
+    for l in ring.lines.iter().skip(start).take(max) {
+        let _ = writeln!(out, "{}\t{}\t{}\t{}", l.seq, l.unix_ms, l.level, l.text);
+    }
+    out
+}
+
+/// События приложения (сервис на Kotlin) — в тот же буфер и logcat.
+pub fn log_external(prio: i32, msg: &str) {
+    let level = prio.clamp(3, 6) as u8;
+    let text = format!("service: {}", censor_domains(msg));
+    ring_push(level, &text);
+    android_log_line(level as i32, &text);
+}
+
+fn emit(level: u8, prefix: &str, msg: &str) {
+    let text = censor_domains(msg);
+    let line = format!("{}{}", prefix, text);
     eprintln!("{}", line);
-    android_log_line(&line);
+    android_log_line(level as i32, &line);
+    ring_push(level, &text);
 }
 
 pub fn log_info(msg: &str) {
-    emit("", msg);
+    emit(4, "", msg);
 }
 pub fn log_warn(msg: &str) {
-    emit("[WARN] ", msg);
+    emit(5, "[WARN] ", msg);
 }
 pub fn log_error(msg: &str) {
-    emit("[ERROR] ", msg);
+    emit(6, "[ERROR] ", msg);
 }
 pub fn debug_enabled() -> bool {
     LOG_VERBOSE.load(Ordering::Relaxed)
@@ -651,7 +721,7 @@ pub fn warn_throttled(key: &str, every: Duration, msg: &str) {
 
 pub fn log_debug(msg: &str) {
     if LOG_VERBOSE.load(Ordering::Relaxed) {
-        emit("[DEBUG] ", msg);
+        emit(3, "[DEBUG] ", msg);
     }
 }
 

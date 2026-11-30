@@ -10,6 +10,7 @@ use crate::guarded;
 use std::ffi::{c_char, c_void, CStr, CString};
 
 type JInt = i32;
+type JLong = i64;
 type JObject = *mut c_void;
 type JString = *mut c_void;
 
@@ -190,6 +191,36 @@ pub extern "system" fn Java_com_amurcanov_tgwsproxy_NativeProxy_wake(_env: *mut 
 pub unsafe extern "system" fn Java_com_amurcanov_tgwsproxy_NativeProxy_getStats(env: *mut JniEnv, _class: JObject) -> JString {
     let s = guarded(String::new(), crate::stats_summary);
     unsafe { to_jstring(env, &s) }
+}
+
+/// Строки лога ядра после `since` (см. config::logs_since): приложение
+/// читает их вместо logcat.
+///
+/// # Safety
+/// Вызывается JVM с валидным JNIEnv.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_amurcanov_tgwsproxy_NativeProxy_getLogsSince(
+    env: *mut JniEnv,
+    _class: JObject,
+    since: JLong,
+) -> JString {
+    let s = guarded(String::new(), || crate::config::logs_since(since.max(0) as u64, 1000));
+    unsafe { to_jstring(env, &s) }
+}
+
+/// Событие приложения в общий лог (сервис на Kotlin).
+///
+/// # Safety
+/// Вызывается JVM с валидным JNIEnv.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_amurcanov_tgwsproxy_NativeProxy_nativeLog(
+    env: *mut JniEnv,
+    _class: JObject,
+    priority: JInt,
+    msg: JString,
+) {
+    let msg = unsafe { from_jstring(env, msg) };
+    guarded((), || crate::config::log_external(priority, &msg))
 }
 
 /// # Safety

@@ -221,3 +221,23 @@ fn stop_frees_the_port_immediately() {
     assert_eq!(crate::start_proxy("127.0.0.1", port, "", SECRET_HEX, false), 0, "restart on the same port");
     assert_eq!(crate::stop_proxy(), 0);
 }
+
+#[test]
+fn log_ring_returns_lines_after_seq_with_levels() {
+    crate::config::log_info("ring test: info line");
+    crate::config::log_warn("ring test: warn\tline\nwith breaks");
+    let all = crate::config::logs_since(0, 10_000);
+    let ours: Vec<&str> = all.lines().filter(|l| l.contains("ring test:")).collect();
+    assert!(ours.len() >= 2, "{}", all);
+    let warn = ours.iter().rev().find(|l| l.contains("warn")).unwrap();
+    let parts: Vec<&str> = warn.splitn(4, '\t').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[2], "5", "WARN level");
+    assert!(parts[1].parse::<u64>().unwrap() > 1_600_000_000_000, "unix ms timestamp");
+    assert_eq!(parts[3], "ring test: warn line with breaks", "single line, no tabs");
+    let seq: u64 = parts[0].parse().unwrap();
+    let after = crate::config::logs_since(seq, 10_000);
+    assert!(!after.contains("ring test: warn"), "lines up to seq are not repeated");
+    crate::config::log_external(5, "port 1443 busy");
+    assert!(crate::config::logs_since(seq, 10_000).contains("\t5\tservice: port 1443 busy"));
+}

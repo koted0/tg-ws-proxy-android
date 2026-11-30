@@ -116,6 +116,12 @@ class ProxyService : Service() {
                 val secretKey = intent.getStringExtra(EXTRA_SECRET_KEY) ?: ""
                 val cfWorkerDomains = intent.getStringExtra(EXTRA_CF_WORKER_DOMAINS) ?: ""
                 val cfH2Media = intent.getBooleanExtra(EXTRA_CF_H2_MEDIA, true)
+                logEvent(
+                    Log.INFO,
+                    "start: port=$port mode=${if (cfEnabled) "CF" else "direct"} pool=$poolSize " +
+                        "h2=$cfH2Media dc=${ips.ifEmpty { "-" }} worker=${cfWorkerDomains.isNotEmpty()} " +
+                        "android=${Build.VERSION.SDK_INT} ${Build.MANUFACTURER} ${Build.MODEL}"
+                )
                 startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, cfWorkerDomains, cfH2Media)
             }
             ACTION_STOP -> {
@@ -128,7 +134,7 @@ class ProxyService : Service() {
                 // Service restarted by system after being killed (START_REDELIVER_INTENT)
                 // If we had saved params, try to restart
                 if (lastPort > 0 && lastSecretKey.isNotEmpty()) {
-                    Log.w(TAG, "Service restarted by system, re-starting proxy")
+                    logEvent(Log.WARN, "service restarted by the system, starting the proxy again")
                     startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastCfWorkerDomains, lastCfH2Media)
                 } else {
                     stopSelf()
@@ -200,7 +206,7 @@ class ProxyService : Service() {
                 // проверяем ещё раз; чужой процесс на порту так не тронем.
                 try {
                     if (NativeProxy.stopProxy() == 0) {
-                        Log.w(TAG, "Stopped an orphaned native proxy that held port $port")
+                        logEvent(Log.WARN, "port $port was held by a leftover proxy core; stopped it")
                     }
                 } catch (e: Throwable) {
                     Log.w(TAG, "stopProxy before start failed", e)
@@ -209,6 +215,7 @@ class ProxyService : Service() {
                 canObtainPort = isPortAvailable(bindIp, port)
             }
             if (!canObtainPort) {
+                logEvent(Log.ERROR, "port $port is busy (another app or proxy is using it)")
                 val str = getString(R.string.port_is_not_available, port)
                 serviceScope.launch(Dispatchers.Main) {
                     Toast.makeText(this@ProxyService, str, Toast.LENGTH_SHORT).show()
@@ -232,13 +239,14 @@ class ProxyService : Service() {
                 if (result == -1) {
                     // Ядро уже запущено (осталось от прошлого сервиса) — перезапуск
                     // с текущими настройками.
-                    Log.w(TAG, "Native proxy was already running, restarting it")
+                    logEvent(Log.WARN, "proxy core was already running; restarting it")
                     NativeProxy.stopProxy()
                     result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 0)
                 }
                 if (result == 0 && stopInProgress) {
                     // Остановку нажали, пока ядро запускалось: не оставляем его
                     // работать без сервиса (иначе порт останется занятым).
+                    logEvent(Log.WARN, "stop was requested while starting; proxy core stopped")
                     NativeProxy.stopProxy()
                 } else if (result == 0) {
                     serviceScope.launch {
@@ -251,7 +259,7 @@ class ProxyService : Service() {
                         }
                     }
                 } else {
-                    Log.e(TAG, "StartProxy returned error code: $result")
+                    logEvent(Log.ERROR, "start failed: proxy core returned $result")
                     serviceScope.launch {
                         updateNotification(getString(R.string.notification_start_error_code, result), force = true)
                         delay(3000.milliseconds)
@@ -259,7 +267,8 @@ class ProxyService : Service() {
                     }
                 }
             } catch (e: Throwable) {
-                Log.e(TAG, "Failed to start proxy via JNA", e)
+                Log.e(TAG, "Failed to start proxy", e)
+                logEvent(Log.ERROR, "start failed: ${e.javaClass.simpleName}: ${e.message}")
                 serviceScope.launch {
                     updateNotification(getString(R.string.notification_error, e.message ?: ""), force = true)
                     delay(3000.milliseconds)
@@ -384,6 +393,7 @@ class ProxyService : Service() {
     private fun stopProxy() {
         if (stopInProgress) return
         stopInProgress = true
+        logEvent(Log.INFO, "stop requested")
         unregisterSystemCallbacks()
         restartJob?.cancel()
         restartJob = null
@@ -426,7 +436,7 @@ class ProxyService : Service() {
         nativeStopDone = finished
 
         if (!finished) {
-            Log.w(TAG, "Native stop is still running after ${NATIVE_STOP_WAIT_MS}ms during $reason")
+            logEvent(Log.WARN, "proxy core is still stopping after ${NATIVE_STOP_WAIT_MS} ms ($reason)")
         }
         return finished
     }
@@ -438,7 +448,7 @@ class ProxyService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         if (_isRunning.value) {
-            Log.w(TAG, "onTaskRemoved: proxy is running, service stays alive")
+            logEvent(Log.INFO, "app removed from recents; the proxy keeps running")
             // The service continues because stopWithTask=false in manifest
             // No action needed — the service keeps running.
         }
@@ -449,6 +459,15 @@ class ProxyService : Service() {
     // переключается (Doze, засыпание Wi-Fi, LTE); ядро должно об этом знать,
     // иначе копит паузы маршрутов и после разблокировки не подключается.
     // ---------------------------------------------------------------------
+
+    /** Событие сервиса: в logcat и в общий лог ядра (виден в приложении и в отчёте). */
+    private fun logEvent(priority: Int, msg: String) {
+        Log.println(priority, TAG, msg)
+        try {
+            NativeProxy.log(priority, msg)
+        } catch (_: Throwable) {
+        }
+    }
 
     private fun nativeCall(name: String, block: () -> Unit) {
         serviceScope.launch {
@@ -498,7 +517,7 @@ class ProxyService : Service() {
                 last = network
                 if (prev != null && prev != network) {
                     // Wi-Fi <-> LTE: сокеты старой сети мертвы.
-                    Log.i(TAG, "Default network changed")
+                    logEvent(Log.INFO, "network: default network changed")
                     nativeCall("networkChanged") { NativeProxy.networkChanged() }
                 } else {
                     nativeCall("setNetworkAvailable") { NativeProxy.setNetworkAvailable(true) }
@@ -510,7 +529,7 @@ class ProxyService : Service() {
                 // onAvailable(LTE) — «сети нет» только если пропала текущая.
                 if (network == current) {
                     current = null
-                    Log.i(TAG, "Default network lost")
+                    logEvent(Log.WARN, "network: lost")
                     nativeCall("setNetworkAvailable") { NativeProxy.setNetworkAvailable(false) }
                 }
             }
@@ -680,6 +699,7 @@ class ProxyService : Service() {
         // в процессе продолжило бы держать порт без сервиса. Остановка
         // идемпотентна — если ядро уже остановлено, это no-op.
         if (!nativeStopDone) {
+            logEvent(Log.WARN, "service destroyed without a stop (system or firmware); stopping the proxy core")
             Thread({
                 try {
                     NativeProxy.stopProxy()
