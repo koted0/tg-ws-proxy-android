@@ -377,6 +377,7 @@ fn probe_client_hello(domain: &str) -> Option<Vec<u8>> {
 pub async fn probe_appdata_len(domain: &str, port: u16) -> Option<usize> {
     let client_hello = probe_client_hello(domain)?;
     let probe = async {
+        crate::config::outbound_allowed(domain)?;
         let mut sock = TcpStream::connect((domain, port)).await?;
         sock.write_all(&client_hello).await?;
         let mut flight = Vec::with_capacity(16384);
@@ -674,8 +675,12 @@ pub async fn server_handshake(
 }
 
 async fn proxy_to_masking_domain(conn: TcpStream, initial: Vec<u8>, domain: &str, label: &str) {
+    let connect = async {
+        crate::config::outbound_allowed(domain)?;
+        TcpStream::connect((domain, 443u16)).await
+    };
     let mut upstream =
-        match tokio::time::timeout(MASKING_CONNECT_TIMEOUT, TcpStream::connect((domain, 443u16))).await {
+        match tokio::time::timeout(MASKING_CONNECT_TIMEOUT, connect).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 log_warn(&format!("[{}] masking: cannot connect to {}:443: {}", label, domain, e));

@@ -56,7 +56,10 @@ async fn get_inner(
     max_body: usize,
 ) -> Result<HttpResponse, String> {
     let tcp = match connect_ip {
-        Some(ip) => TcpStream::connect((ip, 443)).await,
+        Some(ip) => match crate::config::outbound_allowed(&ip.to_string()) {
+            Ok(()) => TcpStream::connect((ip, 443)).await,
+            Err(e) => Err(e),
+        },
         None => crate::ws::connect_tcp_ipv4_first(host, 443).await,
     }
     .map_err(|e| format!("connect: {}", e))?;

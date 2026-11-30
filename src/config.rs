@@ -156,6 +156,29 @@ pub static CFPROXY_ENABLED: AtomicBool = AtomicBool::new(true);
 /// идёт HTTP/2-транспортом (src/cf_h2.rs), а не WebSocket.
 pub static CF_H2_MEDIA: AtomicBool = AtomicBool::new(true);
 
+/// Только для тестов: исходящие подключения разрешены лишь к loopback, всё
+/// остальное сразу отвергается (стресс-тесты не должны выходить в сеть).
+#[cfg(test)]
+pub static LOOPBACK_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Можно ли подключаться к `host` (в обычной сборке — всегда да).
+#[inline]
+pub fn outbound_allowed(host: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if LOOPBACK_ONLY.load(Ordering::Relaxed) {
+        let local = host == "localhost"
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !local {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "test: outbound connections are loopback-only",
+            ));
+        }
+    }
+    let _ = host;
+    Ok(())
+}
+
 pub struct CfproxyConfig {
     pub user_domain: String,
     pub domains: Vec<String>,
@@ -588,6 +611,42 @@ pub fn log_error(msg: &str) {
 }
 pub fn debug_enabled() -> bool {
     LOG_VERBOSE.load(Ordering::Relaxed)
+}
+
+/// WARN не чаще раза в `every` на ключ. При недоступном CF каждое
+/// соединение Telegram давало до восьми одинаковых предупреждений; лента
+/// логов и их разбор в приложении грузили телефон. Повторы в окне уходят в
+/// DEBUG, а следующая строка WARN сообщает, сколько их было.
+pub fn warn_throttled(key: &str, every: Duration, msg: &str) {
+    static LAST: Lazy<parking_lot::Mutex<HashMap<String, (Instant, u32)>>> =
+        Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let suppressed = {
+        let mut map = LAST.lock();
+        if map.len() > 512 {
+            map.retain(|_, (t, _)| now.duration_since(*t) < every);
+        }
+        match map.get_mut(key) {
+            Some((t, n)) if now.duration_since(*t) < every => {
+                *n += 1;
+                None
+            }
+            Some(entry) => {
+                let n = entry.1;
+                *entry = (now, 0);
+                Some(n)
+            }
+            None => {
+                map.insert(key.to_string(), (now, 0));
+                Some(0)
+            }
+        }
+    };
+    match suppressed {
+        Some(0) => log_warn(msg),
+        Some(n) => log_warn(&format!("{} (+{} similar in {:.0}s)", msg, n, every.as_secs_f64())),
+        None => log_debug(msg),
+    }
 }
 
 pub fn log_debug(msg: &str) {

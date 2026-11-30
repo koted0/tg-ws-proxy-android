@@ -12,8 +12,8 @@ android {
     defaultConfig {
         applicationId = "com.amurcanov.tgwsproxy"
         targetSdk = 35
-        versionCode = 150
-        versionName = "1.5.0"
+        versionCode = 151
+        versionName = "1.5.1"
 
         // Откуда приложение проверяет обновления и куда ведут ссылки
         // "Репозиторий"/"Issues" в разделе "Информация".

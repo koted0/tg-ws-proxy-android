@@ -768,6 +768,7 @@ async fn cf_attempt(name: String, host: String, use_tls: bool, label: String, pa
                 mark_cfproxy_429_cooldown(&name, &e);
             }
             log_cf_conn_error(
+                &format!("{}/{}", name, use_tls),
                 &format!("[{}] CF WebSocket failed (host={} tls={}): {}", label, host, use_tls, e.compact()),
                 &e,
             );
@@ -924,14 +925,15 @@ mod race_tests {
     }
 }
 
-pub fn log_cf_conn_error(msg: &str, err: &WsError) {
+/// `key` — хост и режим: одинаковые сбои пишутся WARN не чаще раза в 30 с.
+pub fn log_cf_conn_error(key: &str, msg: &str, err: &WsError) {
     if let WsError::Io(e) = err {
         if e.kind() == std::io::ErrorKind::ConnectionReset {
             return;
         }
     }
     // Оригинал пишет сбои CF-подключений как warning.
-    lwarn!("{}", msg);
+    warn_throttled(&format!("cf:{}", key), Duration::from_secs(30), msg);
 }
 
 // активный домен set/save

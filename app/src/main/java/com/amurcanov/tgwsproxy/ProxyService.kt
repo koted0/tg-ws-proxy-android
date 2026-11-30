@@ -46,6 +46,8 @@ class ProxyService : Service() {
     private var notificationStartedAtMs: Long = 0L
     @Volatile
     private var stopInProgress = false
+    // Ядро остановлено штатно (stopProxy дождался завершения).
+    @Volatile private var nativeStopDone = false
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // Saved intent extras for restart on kill / onTaskRemoved
@@ -104,7 +106,6 @@ class ProxyService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                LogManager.clearLogs()
                 val bindIp = intent.getStringExtra(EXTRA_BIND_IP) ?: "127.0.0.1"
                 val port = intent.getIntExtra(EXTRA_PORT, 1443)
                 val ips = intent.getStringExtra(EXTRA_IPS) ?: ""
@@ -188,10 +189,25 @@ class ProxyService : Service() {
 
         acquireWakeLock()
         stopInProgress = false
+        nativeStopDone = false
         
         // Start Go proxy in a separate thread with error handling
         Thread({
-            val canObtainPort = isPortAvailable(bindIp, port)
+            var canObtainPort = isPortAvailable(bindIp, port)
+            if (!canObtainPort) {
+                // Порт может держать наше же ядро, пережившее сервис (система
+                // уничтожила сервис, но не процесс). Останавливаем его и
+                // проверяем ещё раз; чужой процесс на порту так не тронем.
+                try {
+                    if (NativeProxy.stopProxy() == 0) {
+                        Log.w(TAG, "Stopped an orphaned native proxy that held port $port")
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "stopProxy before start failed", e)
+                }
+                Thread.sleep(200)
+                canObtainPort = isPortAvailable(bindIp, port)
+            }
             if (!canObtainPort) {
                 val str = getString(R.string.port_is_not_available, port)
                 serviceScope.launch(Dispatchers.Main) {
@@ -212,8 +228,19 @@ class ProxyService : Service() {
                 // CF proxy/worker сами переключаются TLS(443) <-> HTTP(80) после таймаутов.
                 NativeProxy.setDisableSecure(false)
                 // DEBUG-строки ядра в интерфейсе не показываются — не тратим на них CPU.
-                val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 0)
-                if (result == 0) {
+                var result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 0)
+                if (result == -1) {
+                    // Ядро уже запущено (осталось от прошлого сервиса) — перезапуск
+                    // с текущими настройками.
+                    Log.w(TAG, "Native proxy was already running, restarting it")
+                    NativeProxy.stopProxy()
+                    result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 0)
+                }
+                if (result == 0 && stopInProgress) {
+                    // Остановку нажали, пока ядро запускалось: не оставляем его
+                    // работать без сервиса (иначе порт останется занятым).
+                    NativeProxy.stopProxy()
+                } else if (result == 0) {
                     serviceScope.launch {
                         if (!stopInProgress) {
                             registerSystemCallbacks()
@@ -396,6 +423,7 @@ class ProxyService : Service() {
             completed.await()
             true
         } ?: false
+        nativeStopDone = finished
 
         if (!finished) {
             Log.w(TAG, "Native stop is still running after ${NATIVE_STOP_WAIT_MS}ms during $reason")
@@ -648,6 +676,21 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        // Сервис могли уничтожить в обход stopProxy (прошивка, система): ядро
+        // в процессе продолжило бы держать порт без сервиса. Остановка
+        // идемпотентна — если ядро уже остановлено, это no-op.
+        if (!nativeStopDone) {
+            Thread({
+                try {
+                    NativeProxy.stopProxy()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "StopProxy in onDestroy failed", e)
+                }
+            }, "ProxyStop-destroy").apply {
+                isDaemon = true
+                start()
+            }
+        }
         unregisterSystemCallbacks()
         restartJob?.cancel()
         restartJob = null

@@ -36,14 +36,11 @@ object ProxyController {
         val secretKey = ensureSecretKey(settingsStore)
 
         val parsedIps = buildList {
-            if (isDcAuto) {
-                // Авто (CF): как в оригинале — DC2/DC4 сначала через прямой
-                // WebSocket из пула, Cloudflare остаётся запасным путём. Пул
-                // прогревается в фоне, так что заблокированный прямой путь
-                // клиенту ничего не стоит, а при рабочем трафик не идёт через CF.
-                appendDc(2, SettingsStore.DEFAULT_DIRECT_DC2_IP)
-                appendDc(4, SettingsStore.DEFAULT_DIRECT_DC4_IP)
-            } else {
+            // Авто (CF): весь трафик через Cloudflare, прямые маршруты не задаются.
+            // В 1.5.0 здесь пробовались прямые DC2/DC4 первыми, но в сетях, где
+            // прямое соединение к Telegram устанавливается, а затем тормозится,
+            // это ломало подключение — вернулось поведение 1.4.0.
+            if (!isDcAuto) {
                 appendDc(1, settingsStore.dc1.first())
                 appendDc(2, settingsStore.dc2.first())
                 appendDc(3, settingsStore.dc3.first())

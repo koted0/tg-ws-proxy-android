@@ -9,6 +9,9 @@ mod jni_api;
 pub mod proxy;
 pub mod ws;
 
+#[cfg(test)]
+mod stress_tests;
+
 use config::*;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
@@ -26,6 +29,9 @@ struct ProxyState {
     pools: Arc<ProxyPools>,
     handle: tokio::task::JoinHandle<()>,
     cancel_tasks: CancellationToken,
+    /// Копия дескриптора слушающего сокета: stop снимает его с прослушивания
+    /// сам, не дожидаясь задачи сервера, — порт освобождается гарантированно.
+    listener: Option<socket2::Socket>,
 }
 
 static STATE: OnceCell<Mutex<Option<ProxyState>>> = OnceCell::new();
@@ -45,8 +51,13 @@ fn runtime() -> &'static Runtime {
     })
 }
 
+/// Для вызовов из системных колбэков (сеть, экран): не ждём дольше 500 мс,
+/// пока идёт старт или остановка, — поток Android не должен висеть.
 fn current_pools() -> Option<Arc<ProxyPools>> {
-    state_cell().lock().as_ref().map(|s| s.pools.clone())
+    state_cell()
+        .try_lock_for(std::time::Duration::from_millis(500))?
+        .as_ref()
+        .map(|s| s.pools.clone())
 }
 
 /// Паника в Rust-коде пишется в лог приложения, а не теряется молча.
@@ -94,7 +105,7 @@ pub fn start_proxy(host: &str, port: u16, dc_ips: &str, secret: &str, verbose: b
     let pools = Arc::new(ProxyPools::new(cancel_tasks.clone()));
 
     // Ждём результат bind перед возвратом, чтобы UI знал, слушает ли прокси.
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Option<socket2::Socket>, String>>();
     let pools_task = pools.clone();
     let host_task = host.to_string();
     let cancel_root = cancel_tasks.clone();
@@ -102,7 +113,8 @@ pub fn start_proxy(host: &str, port: u16, dc_ips: &str, secret: &str, verbose: b
         let addr = format!("{}:{}", host_task, port);
         match tokio::net::TcpListener::bind((host_task.as_str(), port)).await {
             Ok(listener) => {
-                let _ = tx.send(Ok(()));
+                let dup = socket2::SockRef::from(&listener).try_clone().ok();
+                let _ = tx.send(Ok(dup));
                 if let Err(e) = run_proxy(pools_task, host_task, port, dc_opt_map, cancel_root, listener).await {
                     lerror!("listen on {}: {}", addr, e);
                 }
@@ -114,17 +126,19 @@ pub fn start_proxy(host: &str, port: u16, dc_ips: &str, secret: &str, verbose: b
         }
     });
 
-    match rx.recv() {
-        Ok(Ok(())) => {}
+    let listener = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(dup)) => dup,
         _ => {
+            cancel_tasks.cancel();
             handle.abort();
             return -3;
         }
-    }
+    };
     *guard = Some(ProxyState {
         pools,
         handle,
         cancel_tasks,
+        listener,
     });
     0
 }
@@ -139,14 +153,24 @@ pub fn stop_proxy() -> i32 {
     // graceful shutdown — рантайм не дропаем
     linfo!("StopProxy: cancelling all tasks");
     state.cancel_tasks.cancel();
+    // Порт освобождается сразу: ядро снимает сокет с прослушивания, даже если
+    // задача сервера не успеет (или не сможет) завершиться.
+    if let Some(sock) = &state.listener {
+        let _ = sock.shutdown(std::net::Shutdown::Both);
+    }
     let pools = state.pools.clone();
     let handle = state.handle;
+    let abort = handle.abort_handle();
     runtime().block_on(async move {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        if tokio::time::timeout(std::time::Duration::from_secs(2), handle).await.is_err() {
+            abort.abort();
+            lwarn!("StopProxy: server task did not finish in 2s, aborted");
+        }
         pools.reset();
         // Даём закрыться WS из пула до возможного повторного StartProxy.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     });
+    drop(state.listener);
 
     STATS.reset();
     cfproxy::clear_cfproxy_429_cooldowns();

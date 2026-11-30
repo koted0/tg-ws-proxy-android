@@ -92,6 +92,9 @@
     <string name="report_mode">Режим: %1$s</string>
     <string name="report_ws_pool">WS-пул: %1$d</string>
     <string name="report_port">Порт: %1$s</string>
+    <string name="report_stats">Статистика ядра: %1$s</string>
+    <string name="report_proxy_not_running">прокси не запущен</string>
+    <string name="report_recent_logs">Последние строки лога:</string>
     <string name="report_recent_errors">Последние ошибки:</string>
     <string name="donate_developers">Донат разработчикам</string>
     <string name="close">Закрыть</string>

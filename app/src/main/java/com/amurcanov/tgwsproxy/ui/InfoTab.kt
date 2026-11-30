@@ -87,6 +87,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.BuildConfig
 import com.amurcanov.tgwsproxy.LogEntry
 import com.amurcanov.tgwsproxy.LogManager
+import com.amurcanov.tgwsproxy.NativeProxy
+import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
 import com.amurcanov.tgwsproxy.UPDATE_DIALOG_ACTION_POSTPONED
@@ -145,7 +147,6 @@ fun InfoTab(settingsStore: SettingsStore) {
     val savedCustomCfDomain by settingsStore.customCfDomain.collectAsStateWithLifecycle(initialValue = "")
     val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
     val updateLastError by settingsStore.updateLastError.collectAsStateWithLifecycle(initialValue = "")
-    val currentLogs by LogManager.logs.collectAsStateWithLifecycle()
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
     val scrollState = rememberScrollState()
     val updateStatusSubtitle = when {
@@ -156,16 +157,25 @@ fun InfoTab(settingsStore: SettingsStore) {
         updateLastError.isNotBlank() -> stringResource(R.string.update_last_check_failed)
         else -> stringResource(R.string.update_check_manually)
     }
-    val reportText = buildSupportReport(
-        port = savedPort,
-        poolSize = savedPoolSize,
-        cfEnabled = savedCfEnabled,
-        cfH2Media = savedCfH2Media,
-        customCfDomainEnabled = savedCustomCfDomainEnabled,
-        customCfDomain = savedCustomCfDomain,
-        logs = currentLogs,
-        context = context
-    )
+    // Отчёт собирается по нажатию: экран «Инфо» не перестраивается на каждую
+    // новую строку лога.
+    val buildReport = {
+        buildSupportReport(
+            port = savedPort,
+            poolSize = savedPoolSize,
+            cfEnabled = savedCfEnabled,
+            cfH2Media = savedCfH2Media,
+            customCfDomainEnabled = savedCustomCfDomainEnabled,
+            customCfDomain = savedCustomCfDomain,
+            logs = LogManager.logs.value,
+            stats = if (ProxyService.isRunning.value) {
+                runCatching { NativeProxy.getStats() }.getOrNull()
+            } else {
+                null
+            },
+            context = context
+        )
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -247,7 +257,7 @@ fun InfoTab(settingsStore: SettingsStore) {
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val clipboard = context.getSystemService(ClipboardManager::class.java)
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("TgWsProxy Report", reportText))
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("TgWsProxy Report", buildReport()))
                         Toast.makeText(context, context.getString(R.string.report_copied), Toast.LENGTH_SHORT).show()
                     },
                     icon = {
@@ -1057,6 +1067,7 @@ private fun buildSupportReport(
     customCfDomainEnabled: Boolean,
     customCfDomain: String,
     logs: List<LogEntry>,
+    stats: String?,
     context: Context
 ): String {
     val androidVersion = Build.VERSION.RELEASE ?: "?"
@@ -1115,6 +1126,11 @@ private fun buildSupportReport(
         }
     }
 
+    val levelTag = { p: Int -> when (p) { 6 -> "E"; 5 -> "W"; 3 -> "D"; else -> "I" } }
+    val recentLines = logs.takeLast(60).joinToString("\n") { entry ->
+        "${levelTag(entry.priority)} ${entry.message}${if (entry.count > 1) " (x${entry.count})" else ""}"
+    }.ifBlank { context.getString(R.string.none_lower) }
+
     return buildString {
         appendLine(context.getString(R.string.report_app_version, BuildConfig.VERSION_NAME))
         appendLine(context.getString(R.string.report_android, androidVersion, sdkInt))
@@ -1140,7 +1156,12 @@ private fun buildSupportReport(
         appendLine()
         appendLine()
         appendLine(context.getString(R.string.report_recent_errors))
-        append(errorsBlock)
+        appendLine(errorsBlock)
+        appendLine()
+        appendLine(context.getString(R.string.report_stats, stats ?: context.getString(R.string.report_proxy_not_running)))
+        appendLine()
+        appendLine(context.getString(R.string.report_recent_logs))
+        append(recentLines)
     }.trim()
 }
 

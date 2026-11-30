@@ -604,7 +604,14 @@ object LogManager {
             val readerJob = launch(Dispatchers.IO) {
                 try {
                     val pid = android.os.Process.myPid()
-                    val process = ProcessBuilder("logcat", "-v", "tag", "--pid", pid.toString())
+                    // -T 300: только последние строки, а не весь накопленный
+                    // буфер. Раньше при открытии приложения logcat отдавал всю
+                    // историю процесса (тысячи строк после часов работы), и их
+                    // разбор подвешивал интерфейс. Фильтр по тегу — на стороне logd.
+                    val process = ProcessBuilder(
+                        "logcat", "-v", "tag", "--pid", pid.toString(), "-T", "300",
+                        "TgWsProxy:V", "ProxyService:I", "*:S"
+                    )
                         .redirectErrorStream(true)
                         .start()
                         
@@ -672,7 +679,7 @@ object LogManager {
                 result.addLast(entry)
             }
         }
-        while (result.size > 50) {
+        while (result.size > MAX_ENTRIES) {
             result.removeFirst()
         }
         return result.toList()
@@ -695,6 +702,17 @@ object LogManager {
         val priority: Int
 
         when {
+            // Строки сервиса (Kotlin): «W/ProxyService: …» — в отчёт попадают
+            // остановки, перезапуски и сбои старта.
+            raw.contains("/ProxyService:") -> {
+                message = "service: " + raw.substringAfter("/ProxyService:").trim()
+                priority = when (raw.firstOrNull()) {
+                    'E' -> 6
+                    'W' -> 5
+                    else -> 4
+                }
+                isError = priority == 6
+            }
             raw.contains("[ERROR]") -> {
                 message = raw.substringAfter("[ERROR]").trim()
                 isError = true
@@ -733,7 +751,6 @@ object LogManager {
         }
 
         // Remove emojis and stickers
-        val emojiRegex = Regex("[\\x{1F300}-\\x{1F5FF}\\x{1F900}-\\x{1F9FF}\\x{1F600}-\\x{1F64F}\\x{1F680}-\\x{1F6FF}\\x{2600}-\\x{26FF}\\x{2700}-\\x{27BF}\\x{1F1E6}-\\x{1F1FF}\\x{1F191}-\\x{1F251}\\x{1F004}\\x{1F0CF}\\x{1F170}-\\x{1F171}\\x{1F17E}-\\x{1F17F}\\x{1F18E}\\x{3030}\\x{2B50}\\x{2B55}\\x{2934}-\\x{2935}\\x{2B05}-\\x{2B07}\\x{2B1B}-\\x{2B1C}\\x{3297}\\x{3299}\\x{303D}\\x{00A9}\\x{00AE}\\x{2122}\\x{23F3}\\x{24C2}\\x{23E9}-\\x{23EF}\\x{25B6}\\x{23F8}-\\x{23FA}⚠✅❌⚡🔥🔄🔗]")
         message = message.replace(emojiRegex, "").trim()
 
         val isEssential = listOf(
@@ -749,4 +766,11 @@ object LogManager {
             priority = priority,
             isEssential = isEssential
         )
-    }}
+    }
+
+    // Сколько строк держим: хватает на экран логов и на отчёт.
+    private const val MAX_ENTRIES = 150
+
+    // Компилируется один раз (раньше — на каждую строку лога).
+    private val emojiRegex = Regex("[\\x{1F300}-\\x{1F5FF}\\x{1F900}-\\x{1F9FF}\\x{1F600}-\\x{1F64F}\\x{1F680}-\\x{1F6FF}\\x{2600}-\\x{26FF}\\x{2700}-\\x{27BF}\\x{1F1E6}-\\x{1F1FF}\\x{1F191}-\\x{1F251}\\x{1F004}\\x{1F0CF}\\x{1F170}-\\x{1F171}\\x{1F17E}-\\x{1F17F}\\x{1F18E}\\x{3030}\\x{2B50}\\x{2B55}\\x{2934}-\\x{2935}\\x{2B05}-\\x{2B07}\\x{2B1B}-\\x{2B1C}\\x{3297}\\x{3299}\\x{303D}\\x{00A9}\\x{00AE}\\x{2122}\\x{23F3}\\x{24C2}\\x{23E9}-\\x{23EF}\\x{25B6}\\x{23F8}-\\x{23FA}⚠✅❌⚡🔥🔄🔗]")
+}

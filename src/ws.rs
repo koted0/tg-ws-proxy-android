@@ -950,6 +950,7 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<String, Ws
 /// первым, а до Cloudflare по IPv6 TCP поднимается, но TLS виснет
 /// (Flowseal/tg-ws-proxy#1695). IP-литералы подключаются как есть.
 pub(crate) async fn connect_tcp_ipv4_first(dial_addr: &str, port: u16) -> std::io::Result<TcpStream> {
+    outbound_allowed(dial_addr)?;
     if let Ok(ip) = dial_addr.parse::<IpAddr>() {
         return TcpStream::connect((ip, port)).await;
     }

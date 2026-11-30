@@ -1396,6 +1396,7 @@ async fn tcp_fallback_connect(dst: &str, port: u16, relay_init: &[u8], label: &s
     }
     linfo!("[{}] TCP fallback to {}:{}", label, dst, port);
     let attempt = async {
+        outbound_allowed(dst)?;
         let mut remote = TcpStream::connect((dst, port)).await?;
         let _ = remote.set_nodelay(true);
         remote.write_all(relay_init).await?;
@@ -2026,7 +2027,11 @@ async fn serve_core<R, W>(
             if ok {
                 linfo!("[{}] DC{}{} fallback closed", label, dc, m_tag);
             } else {
-                lwarn!("[{}] DC{}{} no fallback available", label, dc, m_tag);
+                warn_throttled(
+                    &format!("nofallback:{}{}", dc, m_tag),
+                    Duration::from_secs(30),
+                    &format!("[{}] DC{}{} no fallback available", label, dc, m_tag),
+                );
             }
             return;
         }
@@ -2203,6 +2208,9 @@ pub async fn run_proxy(
     let mut accept_errors = 0u32;
     loop {
         let accept = tokio::select! {
+            // Сначала отмена: после stop сокет снят с прослушивания и accept
+            // сыплет ошибками — их не нужно разбирать.
+            biased;
             _ = cancel_root.cancelled() => break,
             a = listener.accept() => a,
         };
@@ -2227,12 +2235,18 @@ pub async fn run_proxy(
                 accept_errors += 1;
                 ldebug!("accept failed: {}", e);
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                if cancel_root.is_cancelled() {
+                    break;
+                }
                 if accept_errors < LISTENER_MAX_ACCEPT_ERRORS {
                     continue;
                 }
                 lwarn!("Listening socket died ({}), restarting server", e);
                 drop(listener);
-                tokio::time::sleep(LISTENER_RESTART_DELAY).await;
+                tokio::select! {
+                    _ = cancel_root.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(LISTENER_RESTART_DELAY) => {}
+                }
                 match TcpListener::bind((host.as_str(), port)).await {
                     Ok(l) => {
                         listener = l;

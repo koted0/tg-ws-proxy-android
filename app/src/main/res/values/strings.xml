@@ -92,6 +92,9 @@
     <string name="report_mode">Mode: %1$s</string>
     <string name="report_ws_pool">WS pool: %1$d</string>
     <string name="report_port">Port: %1$s</string>
+    <string name="report_stats">Core stats: %1$s</string>
+    <string name="report_proxy_not_running">proxy is not running</string>
+    <string name="report_recent_logs">Recent log lines:</string>
     <string name="report_recent_errors">Recent errors:</string>
     <string name="donate_developers">Donate to developers</string>
     <string name="close">Close</string>
