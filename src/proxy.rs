@@ -262,26 +262,10 @@ impl WsPool {
             set.abort_all();
 
             if !cancelled {
-                let mut st = self.state.lock();
-                if connected > 0 {
-                    st.refill_failures.remove(&key);
-                    st.refill_after.remove(&key);
-                } else if !should_record_failure(None) {
-                    st.refill_after.insert(key, now_monotonic() + 5.0);
-                } else {
-                    let failures = st.refill_failures.get(&key).copied().unwrap_or(0) + 1;
-                    st.refill_failures.insert(key, failures);
-                    let delay = backoff_delay(
-                        WS_POOL_REFILL_BACKOFF_INITIAL,
-                        failures,
-                        12,
-                        WS_POOL_REFILL_BACKOFF_MAX,
-                    );
-                    st.refill_after.insert(key, now_monotonic() + delay);
-                    drop(st);
+                let (retry, ready) = self.finish_refill(key, connected);
+                if let Some(delay) = retry {
                     linfo!("WS pool refill failed for {}, retry in {:.0}s", key.tag(), delay);
                 }
-                let ready = self.state.lock().idle.get(&key).map_or(0, |b| b.len());
                 ldebug!("WS pool refilled {}: {} ready", key.tag(), ready);
             }
         }
@@ -289,6 +273,29 @@ impl WsPool {
         if st.refilling.get(&key) == Some(&gen) {
             st.refilling.remove(&key);
         }
+    }
+
+    /// Итог пополнения — под одной блокировкой состояния. Раньше блокировка
+    /// бралась второй раз, пока первая ещё держалась (успех или нет сети):
+    /// parking_lot не реентерабелен, поток tokio вставал навсегда, за ним
+    /// остальные, и прокси вместе с остановкой зависал.
+    /// Возвращает (через сколько секунд повторить после провала, готово в пуле).
+    fn finish_refill(&self, key: PoolKey, connected: usize) -> (Option<f64>, usize) {
+        let mut st = self.state.lock();
+        let mut retry = None;
+        if connected > 0 {
+            st.refill_failures.remove(&key);
+            st.refill_after.remove(&key);
+        } else if !should_record_failure(None) {
+            st.refill_after.insert(key, now_monotonic() + 5.0);
+        } else {
+            let failures = st.refill_failures.get(&key).copied().unwrap_or(0) + 1;
+            st.refill_failures.insert(key, failures);
+            let delay = backoff_delay(WS_POOL_REFILL_BACKOFF_INITIAL, failures, 12, WS_POOL_REFILL_BACKOFF_MAX);
+            st.refill_after.insert(key, now_monotonic() + delay);
+            retry = Some(delay);
+        }
+        (retry, st.idle.get(&key).map_or(0, |b| b.len()))
     }
 
     fn schedule_rotation(self: &Arc<Self>, key: PoolKey, target_ip: String) {
@@ -624,33 +631,38 @@ impl CfWorkerPool {
             }
         }
         if needed > 0 && !aborted {
-            let now = now_monotonic();
-            let mut st = self.state.lock();
-            if connected > 0 {
-                st.refill_failures.remove(&dc);
-                st.refill_after.remove(&dc);
-            } else if !should_record_failure(None) {
-                st.refill_after.insert(dc, now + 5.0);
-            } else if !st.defer_if_all_workers_paused(dc, &worker_domains, now) {
-                let failures = st.refill_failures.get(&dc).copied().unwrap_or(0) + 1;
-                st.refill_failures.insert(dc, failures);
-                let delay = backoff_delay(
-                    WS_POOL_REFILL_BACKOFF_INITIAL,
-                    failures,
-                    12,
-                    WS_POOL_REFILL_BACKOFF_MAX,
-                );
-                st.refill_after.insert(dc, now + delay);
-                drop(st);
+            let (retry, ready) = self.finish_refill(dc, connected, &worker_domains);
+            if let Some(delay) = retry {
                 linfo!("CF worker pool refill failed for DC{}, retry in {:.0}s", dc, delay);
             }
-            let ready = self.state.lock().idle.get(&dc).map_or(0, |b| b.len());
             ldebug!("CF worker pool refilled DC{}: {} ready", dc, ready);
         }
         let mut st = self.state.lock();
         if st.refilling.get(&dc) == Some(&gen) {
             st.refilling.remove(&dc);
         }
+    }
+
+    /// Итог пополнения под одной блокировкой (см. WsPool::finish_refill: здесь
+    /// была та же двойная блокировка — при успехе, без сети и когда все
+    /// воркеры на паузе прокси зависал).
+    fn finish_refill(&self, dc: i32, connected: usize, worker_domains: &[String]) -> (Option<f64>, usize) {
+        let now = now_monotonic();
+        let mut st = self.state.lock();
+        let mut retry = None;
+        if connected > 0 {
+            st.refill_failures.remove(&dc);
+            st.refill_after.remove(&dc);
+        } else if !should_record_failure(None) {
+            st.refill_after.insert(dc, now + 5.0);
+        } else if !st.defer_if_all_workers_paused(dc, worker_domains, now) {
+            let failures = st.refill_failures.get(&dc).copied().unwrap_or(0) + 1;
+            st.refill_failures.insert(dc, failures);
+            let delay = backoff_delay(WS_POOL_REFILL_BACKOFF_INITIAL, failures, 12, WS_POOL_REFILL_BACKOFF_MAX);
+            st.refill_after.insert(dc, now + delay);
+            retry = Some(delay);
+        }
+        (retry, st.idle.get(&dc).map_or(0, |b| b.len()))
     }
 
     fn schedule_rotation(self: &Arc<Self>, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
@@ -2504,6 +2516,87 @@ mod tests {
         drop(client_side);
         tokio::time::timeout(Duration::from_secs(10), bridge).await.expect("bridge ends").unwrap();
         server.abort();
+    }
+
+    /// Регрессия: итог пополнения пулов (успех, все воркеры на паузе) брал
+    /// блокировку состояния второй раз — поток вставал навсегда, за ним весь
+    /// рантайм и остановка прокси.
+    #[test]
+    fn pool_refill_bookkeeping_does_not_deadlock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ws = WsPool::new(CancellationToken::new());
+            let key = PoolKey { dc: 2, is_media: false, is_test: false };
+            assert_eq!(ws.finish_refill(key, 1).0, None, "success clears the backoff");
+            let _ = ws.finish_refill(key, 0);
+            let cf = CfWorkerPool::new(CancellationToken::new());
+            let domains = vec!["w.example".to_string()];
+            assert_eq!(cf.finish_refill(2, 1, &domains).0, None);
+            cf.state
+                .lock()
+                .exhausted_until
+                .insert("w.example".to_string(), (now_monotonic() + 60.0, false));
+            assert_eq!(cf.finish_refill(2, 0, &domains).0, None, "all workers paused: refill deferred");
+            assert!(ws.state.try_lock().is_some() && cf.state.try_lock().is_some(), "locks released");
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("pool bookkeeping deadlocked");
+    }
+
+    /// Успешное пополнение пула CF Worker (локальный WS-сервер на 127.0.0.1:80)
+    /// доходит до конца. До исправления поток зависал на двойной блокировке.
+    /// Без прав на порт 80 (CI без root) тест пропускается.
+    #[test]
+    fn cf_worker_refill_success_completes() {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:80") {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("skip cf_worker_refill_success_completes: port 80 unavailable ({})", e);
+                return;
+            }
+        };
+        listener.set_nonblocking(true).unwrap();
+        crate::set_pool_size(4);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::from_std(listener).unwrap();
+                tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 4096];
+                            let mut got = Vec::new();
+                            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                                let n = sock.read(&mut buf).await.unwrap_or(0);
+                                if n == 0 {
+                                    return;
+                                }
+                                got.extend_from_slice(&buf[..n]);
+                            }
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        });
+                    }
+                });
+                let pool = Arc::new(CfWorkerPool::new(CancellationToken::new()));
+                pool.try_secure_first.store(false, Ordering::Relaxed);
+                pool.state.lock().refilling.insert(2, 7);
+                pool.clone()
+                    .refill(2, "149.154.167.51".to_string(), vec!["127.0.0.1".to_string()], 7)
+                    .await;
+                let ready = pool.state.lock().idle.get(&2).map_or(0, |b| b.len());
+                let _ = tx.send(ready);
+            });
+        });
+        let ready = rx.recv_timeout(Duration::from_secs(15)).expect("CF worker refill deadlocked or hung");
+        assert_eq!(ready, 1, "the connected worker WS is in the pool");
     }
 
     #[test]

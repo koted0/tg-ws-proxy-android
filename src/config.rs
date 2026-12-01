@@ -327,11 +327,34 @@ pub fn normalize_domain_pool(domains: &[String]) -> Vec<String> {
 }
 
 /// proxy/config.py::coerce_domain_list — строка или список через , ; пробелы.
+/// Из того, что вставил пользователь, — голое имя хоста: без схемы
+/// (`https://`, `wss://`), пути, запроса, порта и точки в конце. Раньше
+/// `https://name.user.workers.dev/` уходил в DNS как есть и не резолвился.
+pub fn normalize_host(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(i) = s.find("://") {
+        s = &s[i + 3..];
+    }
+    if let Some(i) = s.find(['/', '?', '#']) {
+        s = &s[..i];
+    }
+    if let Some(i) = s.rfind('@') {
+        s = &s[i + 1..];
+    }
+    if let Some((host, port)) = s.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            s = host;
+        }
+    }
+    s.trim_end_matches('.').to_ascii_lowercase()
+}
+
 pub fn coerce_domain_list_str(value: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut result = Vec::new();
     for item in value.replace(',', " ").replace(';', " ").split_whitespace() {
-        let item = item.trim();
+        let item = normalize_host(item);
+        let item = item.as_str();
         if item.is_empty() {
             continue;
         }

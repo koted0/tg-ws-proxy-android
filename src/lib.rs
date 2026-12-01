@@ -158,18 +158,21 @@ pub fn stop_proxy() -> i32 {
     if let Some(sock) = &state.listener {
         let _ = sock.shutdown(std::net::Shutdown::Both);
     }
-    let pools = state.pools.clone();
+    // Ждём задачу сервера опросом, без таймеров tokio: остановка не должна
+    // зависеть от того, живы ли потоки рантайма (иначе зависший рантайм держал
+    // бы stop — и вместе с ним все последующие start — вечно).
     let handle = state.handle;
-    let abort = handle.abort_handle();
-    runtime().block_on(async move {
-        if tokio::time::timeout(std::time::Duration::from_secs(2), handle).await.is_err() {
-            abort.abort();
-            lwarn!("StopProxy: server task did not finish in 2s, aborted");
-        }
-        pools.reset();
-        // Даём закрыться WS из пула до возможного повторного StartProxy.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !handle.is_finished() {
+        handle.abort();
+        lwarn!("StopProxy: server task did not finish in 2s, aborted");
+    }
+    state.pools.reset();
+    // Даём закрыться WS из пула до возможного повторного StartProxy.
+    std::thread::sleep(std::time::Duration::from_millis(100));
     drop(state.listener);
 
     STATS.reset();

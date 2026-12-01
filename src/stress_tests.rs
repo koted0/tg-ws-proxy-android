@@ -209,7 +209,6 @@ fn shutdown_of_listener_dup_frees_the_port() {
 fn stop_frees_the_port_immediately() {
     LOOPBACK_ONLY.store(true, Ordering::SeqCst);
     let port = StdListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    crate::set_pool_size(0);
     crate::set_cfproxy_config(false, "");
     assert_eq!(crate::start_proxy("127.0.0.1", port, "", SECRET_HEX, false), 0);
     let _client = StdStream::connect(("127.0.0.1", port)).unwrap();
@@ -240,4 +239,16 @@ fn log_ring_returns_lines_after_seq_with_levels() {
     assert!(!after.contains("ring test: warn"), "lines up to seq are not repeated");
     crate::config::log_external(5, "port 1443 busy");
     assert!(crate::config::logs_since(seq, 10_000).contains("\t5\tservice: port 1443 busy"));
+}
+
+/// Вставленный целиком URL воркера/домена превращается в имя хоста.
+#[test]
+fn worker_and_cf_domains_are_normalized_to_hosts() {
+    let list = crate::config::coerce_domain_list_str(
+        "https://Calm-Bo.Darkest.Workers.dev/, wss://a.b.dev:443/apiws?x=1 c.co.uk. calm-bo.darkest.workers.dev",
+    );
+    assert_eq!(list, vec!["calm-bo.darkest.workers.dev", "a.b.dev", "c.co.uk"]);
+    crate::set_cf_worker_domains("https://name.user.workers.dev/");
+    assert_eq!(*CF_WORKER_DOMAINS.read(), vec!["name.user.workers.dev".to_string()]);
+    crate::set_cf_worker_domains("");
 }
