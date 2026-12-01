@@ -93,6 +93,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
     val savedCfWorkerDomains by settingsStore.cfWorkerDomains.collectAsStateWithLifecycle(initialValue = "")
     val autoStartOnBoot by settingsStore.autoStartOnBoot.collectAsStateWithLifecycle(initialValue = false)
     val cfH2Media by settingsStore.cfH2Media.collectAsStateWithLifecycle(initialValue = true)
+    val cfDisableTls by settingsStore.cfDisableTls.collectAsStateWithLifecycle(initialValue = false)
     val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
 
     if (!isReady) {
@@ -472,9 +473,36 @@ fun SettingsTab(settingsStore: SettingsStore) {
                             )
                         }
                         Switch(
-                            checked = cfH2Media,
+                            checked = cfH2Media && !cfDisableTls,
                             onCheckedChange = { enabled ->
                                 scope.launch { settingsStore.saveCfH2Media(enabled) }
+                            },
+                            // HTTP/2 работает только поверх TLS.
+                            enabled = !isRunning && !cfDisableTls
+                        )
+                    }
+                    // Как «Disable TLS for CF-proxy and CF-worker» в оригинале.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                stringResource(com.amurcanov.tgwsproxy.R.string.cf_disable_tls),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                stringResource(com.amurcanov.tgwsproxy.R.string.cf_disable_tls_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = cfDisableTls,
+                            onCheckedChange = { enabled ->
+                                scope.launch { settingsStore.saveCfDisableTls(enabled) }
                             },
                             enabled = !isRunning
                         )

@@ -811,6 +811,24 @@ async fn cf_attempt(name: String, host: String, use_tls: bool, label: String, pa
     }
 }
 
+/// Порядок попыток гонки: для каждого домена предпочтительный режим и сразу
+/// за ним второй (если 443 молчит, через STAGGER пробуется 80, и наоборот).
+/// `secure = false` («Без TLS», disable_secure оригинала) — только HTTP(80).
+fn cf_attempt_plan(candidates: Vec<(String, String)>, secure: bool, tls_first: bool) -> Vec<(String, String, bool)> {
+    let mut attempts = Vec::new();
+    for (name, host) in candidates {
+        attempts.push((name.clone(), host.clone(), secure && tls_first));
+        if secure {
+            attempts.push((name, host, !tls_first));
+        }
+        if attempts.len() >= CF_RACE_MAX_ATTEMPTS {
+            break;
+        }
+    }
+    attempts.truncate(CF_RACE_MAX_ATTEMPTS);
+    attempts
+}
+
 /// candidates: (имя для балансера, хост для подключения), в порядке
 /// предпочтения (первым — домен, который недавно работал для этого DC).
 ///
@@ -825,20 +843,7 @@ pub async fn connect_cf_domains(
     path: &str,
     timeout: f64,
 ) -> Option<(RawWebSocket, String)> {
-    let tls_first = secure && cf_prefers_tls();
-    // Для каждого домена — предпочтительный режим и сразу за ним второй:
-    // если 443 молчит, через STAGGER пробуется 80 (и наоборот).
-    let mut attempts: Vec<(String, String, bool)> = Vec::new();
-    for (name, host) in candidates {
-        attempts.push((name.clone(), host.clone(), tls_first));
-        if secure {
-            attempts.push((name, host, !tls_first));
-        }
-        if attempts.len() >= CF_RACE_MAX_ATTEMPTS {
-            break;
-        }
-    }
-    attempts.truncate(CF_RACE_MAX_ATTEMPTS);
+    let attempts = cf_attempt_plan(candidates, secure, secure && cf_prefers_tls());
     if attempts.is_empty() {
         return None;
     }
@@ -862,6 +867,20 @@ pub async fn connect_cf_domains(
 
 #[cfg(test)]
 mod race_tests {
+    #[test]
+    fn disabled_tls_plans_only_port_80_attempts() {
+        let c = || vec![("a.uk".to_string(), "kws2.a.uk".to_string()), ("b.uk".to_string(), "kws2.b.uk".to_string())];
+        let plain = cf_attempt_plan(c(), false, true);
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|(_, _, tls)| !tls), "no TLS attempts when TLS is disabled");
+        let tls = cf_attempt_plan(c(), true, true);
+        let modes: Vec<bool> = tls.iter().map(|(_, _, t)| *t).collect();
+        assert_eq!(modes, vec![true, false, true, false]);
+        let http_first = cf_attempt_plan(c(), true, false);
+        assert_eq!(http_first[0].2, false);
+        assert_eq!(http_first[1].2, true);
+    }
+
     #[test]
     fn http_race_win_does_not_flip_preference_while_tls_works() {
         let mut st = CfConnState::default();

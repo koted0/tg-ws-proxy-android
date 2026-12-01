@@ -1632,9 +1632,11 @@ where
         }
     }
 
-    // 3. Прямой TCP к DC (порт 80 только если пользователь выключил TLS).
+    // 3. Прямой TCP к DC.
     if !fallback_dst.is_empty() {
-        let port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
+        // Как в оригинале: TCP fallback всегда на 443 (disable_secure касается
+        // только CF proxy и CF Worker).
+        let port = 443;
         if let Some(remote) = tcp_fallback_connect(&fallback_dst, port, relay_init, label).await {
             STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
             bridge_tcp(

@@ -61,6 +61,7 @@ class ProxyService : Service() {
     private var lastSecretKey: String = ""
     private var lastCfWorkerDomains: String = ""
     private var lastCfH2Media: Boolean = true
+    private var lastCfDisableTls: Boolean = false
 
     companion object {
         const val ACTION_START = "com.amurcanov.tgwsproxy.START"
@@ -76,6 +77,7 @@ class ProxyService : Service() {
         const val EXTRA_SECRET_KEY = "EXTRA_SECRET_KEY"
         const val EXTRA_CF_WORKER_DOMAINS = "EXTRA_CF_WORKER_DOMAINS"
         const val EXTRA_CF_H2_MEDIA = "EXTRA_CF_H2_MEDIA"
+        const val EXTRA_CF_DISABLE_TLS = "EXTRA_CF_DISABLE_TLS"
         
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "TG_WS_Proxy_Service_v4"
@@ -116,13 +118,14 @@ class ProxyService : Service() {
                 val secretKey = intent.getStringExtra(EXTRA_SECRET_KEY) ?: ""
                 val cfWorkerDomains = intent.getStringExtra(EXTRA_CF_WORKER_DOMAINS) ?: ""
                 val cfH2Media = intent.getBooleanExtra(EXTRA_CF_H2_MEDIA, true)
+                val cfDisableTls = intent.getBooleanExtra(EXTRA_CF_DISABLE_TLS, false)
                 logEvent(
                     Log.INFO,
                     "start: port=$port mode=${if (cfEnabled) "CF" else "direct"} pool=$poolSize " +
-                        "h2=$cfH2Media dc=${ips.ifEmpty { "-" }} worker=${cfWorkerDomains.isNotEmpty()} " +
+                        "h2=$cfH2Media cf_tls=${!cfDisableTls} dc=${ips.ifEmpty { "-" }} worker=${cfWorkerDomains.isNotEmpty()} " +
                         "android=${Build.VERSION.SDK_INT} ${Build.MANUFACTURER} ${Build.MODEL}"
                 )
-                startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, cfWorkerDomains, cfH2Media)
+                startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, cfWorkerDomains, cfH2Media, cfDisableTls)
             }
             ACTION_STOP -> {
                 stopProxy()
@@ -135,7 +138,7 @@ class ProxyService : Service() {
                 // If we had saved params, try to restart
                 if (lastPort > 0 && lastSecretKey.isNotEmpty()) {
                     logEvent(Log.WARN, "service restarted by the system, starting the proxy again")
-                    startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastCfWorkerDomains, lastCfH2Media)
+                    startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastCfWorkerDomains, lastCfH2Media, lastCfDisableTls)
                 } else {
                     stopSelf()
                 }
@@ -163,7 +166,8 @@ class ProxyService : Service() {
     private fun startProxy(bindIp: String, port: Int, ips: String, poolSize: Int = 4,
                            cfEnabled: Boolean = true, cfPriority: Boolean = true,
                            cfDomain: String = "", secretKey: String = "",
-                           cfWorkerDomains: String = "", cfH2Media: Boolean = true) {
+                           cfWorkerDomains: String = "", cfH2Media: Boolean = true,
+                           cfDisableTls: Boolean = false) {
         if (_isRunning.value || stopInProgress) return
         _isVerifiedRunning.value = false
 
@@ -178,6 +182,7 @@ class ProxyService : Service() {
         lastSecretKey = secretKey
         lastCfWorkerDomains = cfWorkerDomains
         lastCfH2Media = cfH2Media
+        lastCfDisableTls = cfDisableTls
         notificationStartedAtMs = System.currentTimeMillis()
         lastNotificationContent = getString(R.string.notification_starting)
         lastNotificationAtMs = notificationStartedAtMs
@@ -232,8 +237,9 @@ class ProxyService : Service() {
                 NativeProxy.setCfWorkerDomains(cfWorkerDomains)
                 // Медиа через CF по HTTP/2, как в оригинале (выключатель — в настройках).
                 NativeProxy.setCfH2Media(cfH2Media)
-                // CF proxy/worker сами переключаются TLS(443) <-> HTTP(80) после таймаутов.
-                NativeProxy.setDisableSecure(false)
+                // По умолчанию CF proxy/worker сами переключаются TLS(443) <-> HTTP(80)
+                // после таймаутов; «Без TLS» (как Disable TLS в оригинале) — только HTTP(80).
+                NativeProxy.setDisableSecure(cfDisableTls)
                 // DEBUG-строки ядра в интерфейсе не показываются — не тратим на них CPU.
                 var result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 0)
                 if (result == -1) {
@@ -359,7 +365,8 @@ class ProxyService : Service() {
                 cfDomain = lastCfDomain,
                 secretKey = lastSecretKey,
                 cfWorkerDomains = lastCfWorkerDomains,
-                cfH2Media = lastCfH2Media
+                cfH2Media = lastCfH2Media,
+                cfDisableTls = lastCfDisableTls
             )
         }
     }

@@ -135,6 +135,8 @@
     <string name="cf_worker_domains">Домены Cloudflare Worker</string>
     <string name="cf_h2_media">HTTP/2 для медиа</string>
     <string name="cf_h2_media_hint">Фото и видео через Cloudflare идут по HTTP/2, как в оригинале. Выключите, если медиа зависает.</string>
+    <string name="cf_disable_tls">Без TLS для CF</string>
+    <string name="cf_disable_tls_hint">Подключаться к Cloudflare (CF proxy и CF Worker) по обычному HTTP, порт 80. Помогает, когда TLS-соединения к Cloudflare режут. HTTP/2 для медиа без TLS не работает.</string>
     <string name="cf_worker_domains_hint">name.username.workers.dev, … (через запятую)</string>
     <string name="battery_optimization_banner">Android может усыплять прокси при заблокированном экране. Нажмите, чтобы разрешить работу в фоне.</string>
 </resources>
