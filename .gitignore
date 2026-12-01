@@ -21,7 +21,10 @@ app/src/main/jniLibs/
 local.properties
 *.jks
 *.keystore
+*.p12
 release.keystore
+keystore.properties
+signing/*.txt
 gradle/gradle-daemon-jvm.properties
 
 # Rust
