@@ -149,6 +149,8 @@ jobs:
         id: keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -eu
           if [ -z "${KEYSTORE_B64}" ]; then
@@ -158,7 +160,16 @@ jobs:
           fi
           dir="$RUNNER_TEMP/signing"
           mkdir -p "$dir"
-          printf '%s' "${KEYSTORE_B64}" | base64 -d > "$dir/release.jks"
+          # Пробелы и переносы, которые редакторы добавляют при копировании, убираем.
+          if ! printf '%s' "${KEYSTORE_B64}" | tr -d ' \t\r\n' | base64 -d > "$dir/release.jks" 2>/dev/null; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is not valid base64: paste the whole content of ANDROID_KEYSTORE_BASE64.txt as one value"
+            exit 1
+          fi
+          if ! keytool -list -storetype PKCS12 -keystore "$dir/release.jks" -storepass "${KEYSTORE_PASSWORD}" -alias "${KEY_ALIAS}" > /dev/null 2>&1; then
+            echo "::error::Cannot open the release keystore: check ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS (tgwsproxy) and that ANDROID_KEYSTORE_BASE64 was copied completely"
+            exit 1
+          fi
+          echo "Release keystore OK ($(wc -c < "$dir/release.jks") bytes, alias ${KEY_ALIAS})"
           echo "file=$dir/release.jks" >> "$GITHUB_OUTPUT"
 
       - name: Build release APKs
