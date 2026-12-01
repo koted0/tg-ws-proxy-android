@@ -10,10 +10,13 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.amurcanov.tgwsproxy"
+        // Свой идентификатор форка (с 1.6.0). Пакеты Kotlin и имена JNI
+        // остаются com.amurcanov.tgwsproxy (namespace) — от applicationId они
+        // не зависят.
+        applicationId = "io.github.koted0.tgwsproxy"
         targetSdk = 35
-        versionCode = 152
-        versionName = "1.5.2"
+        versionCode = 160
+        versionName = "1.6.0"
 
         // Откуда приложение проверяет обновления и куда ведут ссылки
         // "Репозиторий"/"Issues" в разделе "Информация".
@@ -61,25 +64,22 @@ android {
         localProperties.load(localPropertiesFile.inputStream())
     }
 
+    // Подпись релиза: переменные окружения (CI) или local.properties (локально).
+    // KEYSTORE_FILE — путь к keystore (относительный — от корня проекта),
+    // KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD.
+    fun signingProp(name: String): String? =
+        System.getenv(name)?.takeIf { it.isNotBlank() } ?: localProperties.getProperty(name)
+    val releaseKeystore = signingProp("KEYSTORE_FILE")
+        ?.let { path -> rootProject.file(path.removePrefix("../")) }
+        ?.takeIf { it.exists() }
+
     signingConfigs {
         create("release") {
-            val keyFile = localProperties.getProperty("KEYSTORE_FILE")
-            if (keyFile != null) {
-                // Резолвим путь: если начинается с "..", берём от корня проекта
-                val resolvedFile = if (keyFile.startsWith("..")) {
-                    // ../release.keystore -> корень проекта / release.keystore
-                    file(rootDir.resolve(keyFile.substring(3)))
-                } else {
-                    file(keyFile)
-                }
-                if (resolvedFile.exists()) {
-                    storeFile = resolvedFile
-                    storePassword = localProperties.getProperty("KEYSTORE_PASSWORD")
-                    keyAlias = localProperties.getProperty("KEY_ALIAS")
-                    keyPassword = localProperties.getProperty("KEY_PASSWORD")
-                } else {
-                    println("WARNING: Keystore file not found: $keyFile (resolved: ${resolvedFile.absolutePath})")
-                }
+            if (releaseKeystore != null) {
+                storeFile = releaseKeystore
+                storePassword = signingProp("KEYSTORE_PASSWORD")
+                keyAlias = signingProp("KEY_ALIAS")
+                keyPassword = signingProp("KEY_PASSWORD") ?: signingProp("KEYSTORE_PASSWORD")
             }
             enableV1Signing = true
             enableV2Signing = true
@@ -95,22 +95,16 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val keyFile = localProperties.getProperty("KEYSTORE_FILE")
-            val resolvedFile = if (keyFile != null && keyFile.startsWith("..")) {
-                file(rootDir.resolve(keyFile.substring(3)))
-            } else if (keyFile != null) {
-                file(keyFile)
-            } else null
-            
-            if (resolvedFile != null && resolvedFile.exists()) {
+            if (releaseKeystore != null) {
                 signingConfig = signingConfigs.getByName("release")
-                println("✅ Signing config applied: ${resolvedFile.absolutePath}")
+                println("Release signing: ${releaseKeystore.absolutePath}")
             } else {
-                // Без keystore подписываем debug-ключом: неподписанный APK
-                // Android установить не даст.
+                // Без keystore — debug-ключ (неподписанный APK Android не
+                // поставит). Такие сборки не обновляются поверх релизов и
+                // в релизы CI не попадают: там подпись сверяется с
+                // signing/release-cert.sha256.
                 signingConfig = signingConfigs.getByName("debug")
-                println("⚠️ WARNING: Keystore not found, using debug signing")
-                println("   Looked for: ${resolvedFile?.absolutePath ?: keyFile}")
+                println("WARNING: release keystore not found, using debug signing")
             }
         }
     }

@@ -1,14 +1,19 @@
 name: Android Build & Release
 
-# Собирает нативный Rust-движок (cargo-ndk) и APK (Gradle) на Linux-раннере.
+# Собирает Rust-ядро (cargo-ndk) и три APK (Gradle).
 #
-# Подпись: без секретов release-сборка подписывается debug-ключом раннера,
-# который каждый раз новый — такие APK нельзя ставить поверх друг друга.
-# Для обновляемых сборок задайте секреты репозитория:
-#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
-#   ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
+# GitHub Release с готовыми APK создаётся сам:
+#   - push в main, если тега v<versionName> ещё нет: поднять versionName в
+#     app/build.gradle.kts и влить в main — релиз появится автоматически;
+#   - push тега v* (тег обязан совпадать с versionName);
+#   - ручной запуск (Actions -> Run workflow) с release = true.
 #
-# Релиз: push тега вида v1.3.0 или ручной запуск с make_release=true.
+# Релизные APK подписываются постоянным ключом из секретов репозитория
+# ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+# ANDROID_KEY_PASSWORD. Отпечаток сертификата сверяется с
+# signing/release-cert.sha256: APK с другой подписью в релиз не попадут
+# (их нельзя поставить поверх, а Play Protect перепроверяет каждую новую
+# подпись). Сборки PR и сборки без секретов — debug, только артефакты.
 
 on:
   push:
@@ -17,25 +22,22 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      make_release:
-        description: 'Create GitHub Release?'
+      release:
+        description: 'Publish a GitHub Release for the current versionName'
         type: boolean
-        required: true
-        default: false
-      version:
-        description: 'Release tag (e.g. v1.5.2)'
         required: false
-        default: 'v1.5.2'
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: android-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   NDK_VERSION: 27.0.12077973
+  BUILD_TOOLS: 35.0.0
   JAVA_VERSION: '17'
 
 jobs:
@@ -59,9 +61,50 @@ jobs:
     name: Native libs + APK
     runs-on: ubuntu-latest
     needs: rust
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      publish: ${{ steps.plan.outputs.publish }}
+      signed: ${{ steps.verify.outputs.signed }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Release plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          MANUAL_RELEASE: ${{ inputs.release }}
+        run: |
+          set -eu
+          version=$(sed -n 's/.*versionName *= *"\(.*\)".*/\1/p' app/build.gradle.kts | head -1)
+          [ -n "$version" ] || { echo "::error::versionName not found in app/build.gradle.kts"; exit 1; }
+          tag="v${version}"
+          publish=false
+          case "$EVENT" in
+            push)
+              if [ "$REF_TYPE" = tag ]; then
+                if [ "$REF_NAME" != "$tag" ]; then
+                  echo "::error::Tag $REF_NAME does not match versionName $version (expected $tag)"
+                  exit 1
+                fi
+                publish=true
+              elif ! git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+                publish=true
+              fi
+              ;;
+            workflow_dispatch)
+              [ "$MANUAL_RELEASE" = true ] && publish=true
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "versionName=$version tag=$tag publish=$publish"
 
       - name: Setup Java
         uses: actions/setup-java@v5
@@ -85,9 +128,11 @@ jobs:
 
       - name: Install platform, build-tools and NDK
         run: |
-          set -euo pipefail
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
+          set -eu
+          # Без pipefail: yes получает SIGPIPE, когда sdkmanager перестаёт читать,
+          # и с pipefail шаг падал («yes: Broken pipe»).
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;${BUILD_TOOLS}" "ndk;${NDK_VERSION}" > /dev/null
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Install cargo-ndk
@@ -100,69 +145,117 @@ jobs:
           cargo ndk -t armeabi-v7a --platform 21 -o app/src/main/jniLibs build --release --locked
           ls -la app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
 
-      - name: Restore release keystore (optional)
+      - name: Restore release keystore
+        id: keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          set -euo pipefail
-          rm -f local.properties
+          set -eu
           if [ -z "${KEYSTORE_B64}" ]; then
-            echo "No keystore secret: release APKs will use debug signing"
+            echo "No ANDROID_KEYSTORE_BASE64 secret: APKs will be debug-signed (artifacts only)"
+            echo "file=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "${KEYSTORE_B64}" | base64 -d > release.keystore
-          {
-            echo "KEYSTORE_FILE=../release.keystore"
-            echo "KEYSTORE_PASSWORD=${KEYSTORE_PASS}"
-            echo "KEY_ALIAS=${KEY_ALIAS}"
-            echo "KEY_PASSWORD=${KEY_PASS}"
-          } > local.properties
+          dir="$RUNNER_TEMP/signing"
+          mkdir -p "$dir"
+          printf '%s' "${KEYSTORE_B64}" | base64 -d > "$dir/release.jks"
+          echo "file=$dir/release.jks" >> "$GITHUB_OUTPUT"
 
       - name: Build release APKs
+        env:
+          KEYSTORE_FILE: ${{ steps.keystore.outputs.file }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Collect APKs
+      - name: Collect and verify APKs
+        id: verify
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
-          version=$(sed -n 's/.*versionName *= *"\(.*\)".*/\1/p' app/build.gradle.kts | head -1)
+          apksigner="${ANDROID_HOME}/build-tools/${BUILD_TOOLS}/apksigner"
+          expected=$(tr -d ' \r\n' < signing/release-cert.sha256)
           mkdir -p dist
+          signed=true
           for flavor in arm32 arm64 universal; do
             src=$(ls app/build/outputs/apk/${flavor}/release/*.apk | head -1)
-            cp "$src" "dist/tg-ws-proxy-android-v${version}-${flavor}.apk"
+            dst="dist/tg-ws-proxy-android-v${VERSION}-${flavor}.apk"
+            cp "$src" "$dst"
+            "$apksigner" verify --verbose "$dst" | grep -E "^Verified using|^Number of signers" || true
+            cert=$("$apksigner" verify --print-certs "$dst" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+            echo "$dst: certificate SHA-256 $cert"
+            [ "$cert" = "$expected" ] || signed=false
           done
-          ls -la dist
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+          if [ "$signed" != true ]; then
+            echo "::warning::APKs are not signed with the release key from signing/release-cert.sha256 (debug build)"
+          fi
+          rm -f "${RUNNER_TEMP}/signing/release.jks"
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
           name: tg-ws-proxy-android-apks
-          path: dist/*.apk
+          path: dist/*
 
   release:
     name: GitHub Release
     runs-on: ubuntu-latest
     needs: build
-    if: >-
-      ${{ startsWith(github.ref, 'refs/tags/v') ||
-          (github.event_name == 'workflow_dispatch' &&
-           github.event.inputs.make_release == 'true') }}
+    if: needs.build.outputs.publish == 'true'
     permissions:
       contents: write
     steps:
+      - name: Require the release signature
+        if: needs.build.outputs.signed != 'true'
+        run: |
+          echo "::error::APKs are not signed with the release key (signing/release-cert.sha256)."
+          echo "::error::Add the ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets (see README) and re-run."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v5
+
       - name: Download APKs
         uses: actions/download-artifact@v4
         with:
           name: tg-ws-proxy-android-apks
           path: dist
 
+      - name: Release notes
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -eu
+          awk -v head="## Что нового в ${VERSION}" '
+            $0 == head { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' README.md > notes.md
+          [ -s notes.md ] || echo "Сборка ${VERSION}." > notes.md
+          cert=$(tr -d ' \r\n' < signing/release-cert.sha256)
+          {
+            echo
+            echo "---"
+            echo "**Какой APK скачать:** \`arm64\` — почти все современные телефоны, \`universal\` — если не уверены, \`arm32\` — старые 32-битные."
+            echo
+            echo "Подпись: SHA-256 сертификата \`${cert}\` (проверка: \`apksigner verify --print-certs\`). Контрольные суммы — в \`SHA256SUMS.txt\`."
+          } >> notes.md
+          cat notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.version }}
-          name: TG WS Proxy Android ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.version }}
-          files: dist/*.apk
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: TG WS Proxy Android ${{ needs.build.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          body_path: notes.md
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
           draft: false
           prerelease: false
+          make_latest: true
