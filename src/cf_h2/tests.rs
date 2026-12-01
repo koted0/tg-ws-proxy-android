@@ -287,6 +287,12 @@ fn start_bridge(lane: Arc<Lane>, proto: u32) -> (Client, tokio::task::JoinHandle
 }
 
 #[test]
+fn h2_backoff_doubles_up_to_ten_minutes() {
+    let secs: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 40].iter().map(|n| h2_backoff(*n).as_secs()).collect();
+    assert_eq!(secs, vec![30, 60, 120, 240, 480, 600, 600, 600]);
+}
+
+#[test]
 fn reply_framing_matches_native_transports() {
     let body = vec![7u8; 8];
     assert_eq!(encode_reply(&body, PROTO_TAG_ABRIDGED)[0], 2);
@@ -524,4 +530,73 @@ async fn live_cf_api_answers_req_pq() {
     assert_eq!(u32::from_le_bytes(reply[20..24].try_into().unwrap()), 0x05162463, "resPQ");
     assert_eq!(&reply[24..40], &nonce[..]);
     println!("bridge: native abridged client got resPQ ({} bytes) over HTTP/2", reply.len());
+}
+
+/// TCP-релей, который по флагу молча перестаёт пересылать данные (DPI или
+/// NAT «заморозил» соединение без RST).
+async fn freezable_relay(target: std::net::SocketAddr, frozen: Arc<AtomicBool>) -> std::net::SocketAddr {
+    async fn pump(
+        mut r: tokio::net::tcp::OwnedReadHalf,
+        mut w: tokio::net::tcp::OwnedWriteHalf,
+        frozen: Arc<AtomicBool>,
+    ) {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = match r.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            if frozen.load(Ordering::SeqCst) {
+                // Сокеты остаются открытыми, данные пропадают.
+                std::future::pending::<()>().await;
+            }
+            if w.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = TcpStream::connect(target).await else { return };
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            tokio::spawn(pump(cr, sw, frozen.clone()));
+            tokio::spawn(pump(sr, cw, frozen.clone()));
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silently_dead_connection_is_dropped_by_ping_and_requests_move_on() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock = MockTg::new(Duration::from_millis(300));
+    tokio::spawn(mock.clone().serve(listener));
+    let frozen = Arc::new(AtomicBool::new(false));
+    let relay = freezable_relay(mock_addr, frozen.clone()).await;
+    // Первое соединение — через релей, следующие — напрямую.
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dial: DialFn = {
+        let dials = dials.clone();
+        Arc::new(move || -> DialFuture {
+            let addr = if dials.fetch_add(1, Ordering::SeqCst) == 0 { relay } else { mock_addr };
+            Box::pin(async move {
+                let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+                Ok(Box::new(tcp) as BoxIo)
+            })
+        })
+    };
+    let lane = Arc::new(Lane::new("kws2.test.invalid", 1, dial));
+    let (mut client, _handle, _cancel) = start_bridge(lane.clone(), PROTO_TAG_INTERMEDIATE);
+    client.send(&packet(1, b"ECHO", 0)).await;
+    assert_eq!(reply_tag(&client.recv_within(5).await.unwrap()), (1, *b"ECHO"));
+
+    frozen.store(true, Ordering::SeqCst);
+    client.send(&packet(2, b"LATE", 0)).await;
+    let r = client.recv_within(10).await.expect("reply after the dead connection was dropped");
+    assert_eq!(reply_tag(&r), (2, *b"DONE"));
+    assert!(lane.connections_opened() >= 2, "a fresh connection replaced the dead one");
 }

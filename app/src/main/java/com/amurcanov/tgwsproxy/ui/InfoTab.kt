@@ -143,6 +143,7 @@ fun InfoTab(settingsStore: SettingsStore) {
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
     val savedCfH2Media by settingsStore.cfH2Media.collectAsStateWithLifecycle(initialValue = true)
+    val savedCfDisableTls by settingsStore.cfDisableTls.collectAsStateWithLifecycle(initialValue = false)
     val savedCustomCfDomainEnabled by settingsStore.customCfDomainEnabled.collectAsStateWithLifecycle(initialValue = false)
     val savedCustomCfDomain by settingsStore.customCfDomain.collectAsStateWithLifecycle(initialValue = "")
     val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
@@ -165,6 +166,7 @@ fun InfoTab(settingsStore: SettingsStore) {
             poolSize = savedPoolSize,
             cfEnabled = savedCfEnabled,
             cfH2Media = savedCfH2Media,
+            cfDisableTls = savedCfDisableTls,
             customCfDomainEnabled = savedCustomCfDomainEnabled,
             customCfDomain = savedCustomCfDomain,
             logs = LogManager.snapshot(),
@@ -1064,6 +1066,7 @@ private fun buildSupportReport(
     poolSize: Int,
     cfEnabled: Boolean,
     cfH2Media: Boolean,
+    cfDisableTls: Boolean,
     customCfDomainEnabled: Boolean,
     customCfDomain: String,
     logs: List<LogEntry>,
@@ -1099,6 +1102,7 @@ private fun buildSupportReport(
     }
     val mode = when {
         !cfEnabled -> context.getString(R.string.report_mode_direct)
+        cfDisableTls -> "Cloudflare (no TLS, port 80)"
         cfH2Media -> "Cloudflare (HTTP/2 media)"
         else -> "Cloudflare (WS media)"
     }

@@ -563,6 +563,36 @@ struct CfConnState {
     timeout_until: HashMap<(String, bool), f64>,
     tls: u64,
     no_tls: u64,
+    /// Когда TLS-попытка к хосту в последний раз реально провалилась.
+    tls_failed_at: HashMap<String, f64>,
+}
+
+/// Сколько помнить провал TLS к хосту при подсчёте предпочтения режима.
+const TLS_FAILURE_MEMORY: f64 = 120.0;
+
+impl CfConnState {
+    /// Успешная попытка. HTTP(80) засчитывается против TLS, только если TLS к
+    /// этому хосту недавно действительно провалился. В гонке HTTP часто
+    /// выигрывает просто потому, что без TLS-рукопожатия быстрее; раньше такие
+    /// победы переключали предпочтение на HTTP до смены сети, а вместе с ним
+    /// выключали HTTP/2 для медиа.
+    fn record_success(&mut self, host: &str, tls: bool, now: f64) {
+        if tls {
+            self.tls += 1;
+            self.tls_failed_at.remove(host);
+        } else if self
+            .tls_failed_at
+            .get(host)
+            .is_some_and(|t| now - t < TLS_FAILURE_MEMORY)
+        {
+            self.no_tls += 1;
+        }
+    }
+
+    fn record_tls_failure(&mut self, host: &str, now: f64) {
+        self.tls_failed_at.retain(|_, t| now - *t < TLS_FAILURE_MEMORY);
+        self.tls_failed_at.insert(host.to_string(), now);
+    }
 }
 
 static CF_CONN: Lazy<parking_lot::Mutex<CfConnState>> =
@@ -580,6 +610,7 @@ pub fn clear_cf_cooldowns(forget_mode: bool) {
     if forget_mode {
         st.tls = 0;
         st.no_tls = 0;
+        st.tls_failed_at.clear();
     }
 }
 
@@ -730,11 +761,7 @@ async fn cf_attempt(name: String, host: String, use_tls: bool, label: String, pa
             {
                 let mut st = CF_CONN.lock();
                 st.timeout_until.remove(&key);
-                if use_tls {
-                    st.tls += 1;
-                } else {
-                    st.no_tls += 1;
-                }
+                st.record_success(&host, use_tls, now_monotonic());
             }
             clear_cfproxy_429_cooldown(&name);
             Some((ws, name))
@@ -746,6 +773,9 @@ async fn cf_attempt(name: String, host: String, use_tls: bool, label: String, pa
                 // Без сети таймаут ничего не говорит о домене.
                 st.timeout_until.remove(&key);
             } else if retry_at.is_some() || !st.timeout_until.contains_key(&key) {
+                if use_tls {
+                    st.record_tls_failure(&host, now);
+                }
                 st.timeout_until.retain(|_, until| *until + CF_TIMEOUT_COOLDOWN > now);
                 st.timeout_until.insert(key, now + CF_TIMEOUT_COOLDOWN);
                 drop(st);
@@ -767,6 +797,10 @@ async fn cf_attempt(name: String, host: String, use_tls: bool, label: String, pa
             if is_http_status_error(&e, 429) {
                 mark_cfproxy_429_cooldown(&name, &e);
             }
+            // HTTP-ответ (handshake-ошибка) значит, что TLS сам по себе прошёл.
+            if use_tls && e.handshake().is_none() {
+                CF_CONN.lock().record_tls_failure(&host, now_monotonic());
+            }
             log_cf_conn_error(
                 &format!("{}/{}", name, use_tls),
                 &format!("[{}] CF WebSocket failed (host={} tls={}): {}", label, host, use_tls, e.compact()),
@@ -775,6 +809,24 @@ async fn cf_attempt(name: String, host: String, use_tls: bool, label: String, pa
             None
         }
     }
+}
+
+/// Порядок попыток гонки: для каждого домена предпочтительный режим и сразу
+/// за ним второй (если 443 молчит, через STAGGER пробуется 80, и наоборот).
+/// `secure = false` («Без TLS», disable_secure оригинала) — только HTTP(80).
+fn cf_attempt_plan(candidates: Vec<(String, String)>, secure: bool, tls_first: bool) -> Vec<(String, String, bool)> {
+    let mut attempts = Vec::new();
+    for (name, host) in candidates {
+        attempts.push((name.clone(), host.clone(), secure && tls_first));
+        if secure {
+            attempts.push((name, host, !tls_first));
+        }
+        if attempts.len() >= CF_RACE_MAX_ATTEMPTS {
+            break;
+        }
+    }
+    attempts.truncate(CF_RACE_MAX_ATTEMPTS);
+    attempts
 }
 
 /// candidates: (имя для балансера, хост для подключения), в порядке
@@ -791,20 +843,7 @@ pub async fn connect_cf_domains(
     path: &str,
     timeout: f64,
 ) -> Option<(RawWebSocket, String)> {
-    let tls_first = secure && cf_prefers_tls();
-    // Для каждого домена — предпочтительный режим и сразу за ним второй:
-    // если 443 молчит, через STAGGER пробуется 80 (и наоборот).
-    let mut attempts: Vec<(String, String, bool)> = Vec::new();
-    for (name, host) in candidates {
-        attempts.push((name.clone(), host.clone(), tls_first));
-        if secure {
-            attempts.push((name, host, !tls_first));
-        }
-        if attempts.len() >= CF_RACE_MAX_ATTEMPTS {
-            break;
-        }
-    }
-    attempts.truncate(CF_RACE_MAX_ATTEMPTS);
+    let attempts = cf_attempt_plan(candidates, secure, secure && cf_prefers_tls());
     if attempts.is_empty() {
         return None;
     }
@@ -828,6 +867,43 @@ pub async fn connect_cf_domains(
 
 #[cfg(test)]
 mod race_tests {
+    #[test]
+    fn disabled_tls_plans_only_port_80_attempts() {
+        let c = || vec![("a.uk".to_string(), "kws2.a.uk".to_string()), ("b.uk".to_string(), "kws2.b.uk".to_string())];
+        let plain = cf_attempt_plan(c(), false, true);
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|(_, _, tls)| !tls), "no TLS attempts when TLS is disabled");
+        let tls = cf_attempt_plan(c(), true, true);
+        let modes: Vec<bool> = tls.iter().map(|(_, _, t)| *t).collect();
+        assert_eq!(modes, vec![true, false, true, false]);
+        let http_first = cf_attempt_plan(c(), true, false);
+        assert_eq!(http_first[0].2, false);
+        assert_eq!(http_first[1].2, true);
+    }
+
+    #[test]
+    fn http_race_win_does_not_flip_preference_while_tls_works() {
+        let mut st = CfConnState::default();
+        // HTTP быстрее выиграл гонку, TLS не проваливался — предпочтение TLS остаётся.
+        for _ in 0..5 {
+            st.record_success("kws2.example", false, 100.0);
+        }
+        assert_eq!((st.tls, st.no_tls), (0, 0));
+        // TLS к хосту реально провалился — победы HTTP засчитываются.
+        st.record_tls_failure("kws2.example", 100.0);
+        st.record_success("kws2.example", false, 101.0);
+        st.record_success("kws4.example", false, 101.0);
+        assert_eq!(st.no_tls, 1, "only the host whose TLS failed counts");
+        // Провал TLS забывается через TLS_FAILURE_MEMORY.
+        st.record_success("kws2.example", false, 100.0 + TLS_FAILURE_MEMORY + 1.0);
+        assert_eq!(st.no_tls, 1);
+        // Успех TLS снимает отметку о провале.
+        st.record_tls_failure("kws2.example", 300.0);
+        st.record_success("kws2.example", true, 301.0);
+        st.record_success("kws2.example", false, 302.0);
+        assert_eq!((st.tls, st.no_tls), (1, 1));
+    }
+
     use super::*;
     use std::time::Instant;
 

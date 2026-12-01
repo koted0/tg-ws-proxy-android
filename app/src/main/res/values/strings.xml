@@ -135,6 +135,8 @@
     <string name="cf_worker_domains">Cloudflare Worker domains</string>
     <string name="cf_h2_media">HTTP/2 for media</string>
     <string name="cf_h2_media_hint">Photos and videos via Cloudflare use HTTP/2, as in the original. Turn off if media gets stuck.</string>
+    <string name="cf_disable_tls">Disable TLS for CF</string>
+    <string name="cf_disable_tls_hint">Connect to Cloudflare (CF proxy and CF Worker) over plain HTTP, port 80. Helps when TLS connections to Cloudflare are blocked. HTTP/2 for media does not work without TLS.</string>
     <string name="cf_worker_domains_hint">name.username.workers.dev, … (comma-separated)</string>
     <string name="battery_optimization_banner">Android may put the proxy to sleep when the screen is locked. Tap to allow background work.</string>
 </resources>

@@ -1521,11 +1521,14 @@ async fn cfproxy_acquire_inner(label: &str, dc: i32, is_media: bool) -> Option<R
     let started = now_monotonic();
     let secure = !DISABLE_SECURE.load(Ordering::Relaxed);
     let (ws, chosen) = connect_cf_domains(candidates, label, secure, WS_PATH, CF_CONNECT_TIMEOUT).await?;
-    ldebug!(
-        "[{}] WS CONNECT DC{}{} route=cf setup_ms={:.0}",
+    // Режим в логе: по нему видно, работает ли в сети TLS до Cloudflare.
+    linfo!(
+        "[{}] DC{}{} -> CF proxy {} via {} in {:.0} ms",
         label,
         dc,
         media_tag(is_media),
+        chosen,
+        if ws.secure { "TLS" } else { "HTTP:80" },
         (now_monotonic() - started) * 1000.0
     );
     if crate::balancer::BALANCER.write().update_domain_for_dc(dc, &chosen) {
@@ -1583,10 +1586,11 @@ where
         }
     }
 
-    // 2. Cloudflare proxy. Медиа — HTTP/2-транспортом (как в оригинале,
-    // пока CF отвечает по TLS), иначе и при неудаче — WebSocket /apiws.
+    // 2. Cloudflare proxy. Медиа — HTTP/2-транспортом, при неудаче — WebSocket
+    // /apiws. В отличие от оригинала, HTTP/2 не зависит от того, какой режим
+    // (TLS/HTTP) чаще выигрывал гонку WS: у него своя пауза после провалов.
     if use_cf {
-        if is_media && crate::cf_h2::h2_enabled() && cf_prefers_tls() {
+        if is_media && crate::cf_h2::h2_enabled() {
             if let Some(channel) = crate::cf_h2::H2.open(dc, label).await {
                 STATS.connections_h2.fetch_add(1, Ordering::Relaxed);
                 STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
@@ -1628,9 +1632,11 @@ where
         }
     }
 
-    // 3. Прямой TCP к DC (порт 80 только если пользователь выключил TLS).
+    // 3. Прямой TCP к DC.
     if !fallback_dst.is_empty() {
-        let port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
+        // Как в оригинале: TCP fallback всегда на 443 (disable_secure касается
+        // только CF proxy и CF Worker).
+        let port = 443;
         if let Some(remote) = tcp_fallback_connect(&fallback_dst, port, relay_init, label).await {
             STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
             bridge_tcp(
@@ -1942,7 +1948,17 @@ async fn serve_core<R, W>(
         Some(v) => v,
         None => {
             STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
-            lwarn!("[{}] bad handshake (wrong secret or proto)", label);
+            // Почти всегда это старая запись прокси в Telegram с другим
+            // секретом (например, от прежнего приложения): Telegram стучится
+            // в неё без конца. Подсказка — не чаще раза в минуту.
+            warn_throttled(
+                "bad-handshake",
+                Duration::from_secs(60),
+                &format!(
+                    "[{}] bad handshake (wrong secret or proto): Telegram uses a proxy entry with another secret; remove old 127.0.0.1 entries in Telegram and press «Apply in Telegram»",
+                    label
+                ),
+            );
             drain_bad_handshake(&mut conn_read).await;
             return;
         }

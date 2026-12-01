@@ -70,6 +70,11 @@ const CLIENT_READ_BUF: usize = 64 * 1024;
 /// Соединение lane без ответов дольше этого после сна телефона считается
 /// подозрительным: при включении экрана новые запросы идут в свежее.
 const LANE_STALE_AFTER: Duration = Duration::from_secs(30);
+/// PING по соединению lane, пока в нём есть запросы: молча умершее
+/// соединение (NAT, DPI) раньше замечалось только по таймауту запроса
+/// (65 с), и все медиа-каналы на нём зависали разом.
+const KEEPALIVE_INTERVAL: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(15) };
+const KEEPALIVE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(10) };
 
 /// Медиа через CF идёт HTTP/2 (proxy/config.py::h2_enabled).
 pub fn h2_enabled() -> bool {
@@ -240,7 +245,7 @@ impl Lane {
 
     async fn open_conn(&self) -> Result<Conn, String> {
         let io = (self.dial)().await?;
-        let (sender, connection) = h2::client::Builder::new()
+        let (sender, mut connection) = h2::client::Builder::new()
             .initial_window_size(STREAM_RECEIVE_WINDOW)
             .initial_connection_window_size(CONNECTION_RECEIVE_WINDOW)
             .max_header_list_size(16 * 1024)
@@ -252,7 +257,8 @@ impl Lane {
         let dead = Arc::new(AtomicBool::new(false));
         let flag = dead.clone();
         let (lane_id, host) = (self.id, self.host.clone());
-        tokio::spawn(async move {
+        let ping_pong = connection.ping_pong();
+        let driver = tokio::spawn(async move {
             let res = connection.await;
             flag.store(true, Ordering::Relaxed);
             match res {
@@ -260,6 +266,15 @@ impl Lane {
                 Err(e) => ldebug!("H2 lane={} conn={} host={} closed: {}", lane_id, id, host, e),
             }
         });
+        if let Some(pp) = ping_pong {
+            tokio::spawn(keepalive(
+                pp,
+                self.requests.clone(),
+                dead.clone(),
+                driver.abort_handle(),
+                format!("lane={} conn={} host={}", self.id, id, self.host),
+            ));
+        }
         ldebug!("H2 lane={} conn={} host={} open", self.id, id, self.host);
         self.last_rx_ms.store(monotonic_ms(), Ordering::Relaxed);
         Ok(Conn { sender, dead, id })
@@ -483,6 +498,42 @@ impl Lane {
     }
 }
 
+/// Пока в соединении есть запросы, раз в KEEPALIVE_INTERVAL шлёт PING. Нет
+/// ответа за KEEPALIVE_TIMEOUT — соединение рвётся: h2 завершает его потоки
+/// ошибкой ввода-вывода, и запросы без ответа уходят повтором в новое
+/// соединение. Простаивающее соединение не пингуется (батарея).
+async fn keepalive(
+    mut pp: h2::PingPong,
+    requests: Arc<Semaphore>,
+    dead: Arc<AtomicBool>,
+    driver: AbortHandle,
+    what: String,
+) {
+    loop {
+        tokio::time::sleep(KEEPALIVE_INTERVAL).await;
+        if dead.load(Ordering::Relaxed) || driver.is_finished() {
+            return;
+        }
+        if requests.available_permits() >= MAX_LANE_REQUESTS {
+            continue;
+        }
+        match tokio::time::timeout(KEEPALIVE_TIMEOUT, pp.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return,
+            Err(_) => {
+                lwarn!(
+                    "H2 {}: no PING reply in {:.0}s, dropping the connection",
+                    what,
+                    KEEPALIVE_TIMEOUT.as_secs_f64()
+                );
+                dead.store(true, Ordering::Relaxed);
+                driver.abort();
+                return;
+            }
+        }
+    }
+}
+
 fn retryable(e: &h2::Error) -> bool {
     e.is_go_away() || e.is_io() || e.reason() == Some(h2::Reason::REFUSED_STREAM)
 }
@@ -515,6 +566,8 @@ pub struct H2Pool {
     host_locks: SyncMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     failed_until: SyncMutex<HashMap<String, Instant>>,
     setup_retry_after: SyncMutex<HashMap<i32, Instant>>,
+    /// Провалы подряд по DC: пауза растёт 30 с -> 10 мин, успех сбрасывает.
+    strikes: SyncMutex<HashMap<i32, u32>>,
     next_lane: AtomicU64,
     next_channel: AtomicU64,
     generation: AtomicU64,
@@ -533,25 +586,47 @@ impl H2Pool {
         {
             return None;
         }
-        match tokio::time::timeout(SETUP_TIMEOUT, self.open_inner(dc, label)).await {
-            Ok(channel) => channel,
+        let mut tried = false;
+        let result = tokio::time::timeout(SETUP_TIMEOUT, self.open_inner(dc, label, &mut tried)).await;
+        match result {
+            Ok(Some(channel)) => {
+                self.strikes.lock().remove(&dc);
+                Some(channel)
+            }
+            // Ни один домен не пробовали (все на паузе) — паузу не наращиваем.
+            Ok(None) if !tried => None,
+            Ok(None) => {
+                self.back_off(dc, label, "no CF domain answered over HTTP/2");
+                None
+            }
             Err(_) => {
-                self.setup_retry_after
-                    .lock()
-                    .insert(dc, Instant::now() + DOMAIN_COOLDOWN);
                 STATS.h2_errors.fetch_add(1, Ordering::Relaxed);
-                lwarn!(
-                    "[{}] H2 DC{} setup timed out; using WS for {:.0}s",
-                    label,
-                    dc,
-                    DOMAIN_COOLDOWN.as_secs_f64()
-                );
+                self.back_off(dc, label, "setup timed out");
                 None
             }
         }
     }
 
-    async fn open_inner(&self, dc: i32, label: &str) -> Option<Channel> {
+    /// Пауза HTTP/2 для DC после провала: 30 с, 60 с, … до 10 минут.
+    fn back_off(&self, dc: i32, label: &str, why: &str) {
+        let strikes = {
+            let mut map = self.strikes.lock();
+            let n = map.entry(dc).or_insert(0);
+            *n = n.saturating_add(1);
+            *n
+        };
+        let delay = h2_backoff(strikes);
+        self.setup_retry_after.lock().insert(dc, Instant::now() + delay);
+        lwarn!(
+            "[{}] H2 DC{} media: {}; using WS for {:.0}s",
+            label,
+            dc,
+            why,
+            delay.as_secs_f64()
+        );
+    }
+
+    async fn open_inner(&self, dc: i32, label: &str, tried: &mut bool) -> Option<Channel> {
         if !DC_DEFAULT_IPS.contains_key(&dc) {
             lwarn!("[{}] H2 unsupported DC{} -> existing WS route", label, dc);
             return None;
@@ -581,6 +656,7 @@ impl H2Pool {
                 None => {
                     let id = self.next_lane.fetch_add(1, Ordering::Relaxed) + 1;
                     let lane = Arc::new(Lane::new(&host, id, cf_dialer(host.clone())));
+                    *tried = true;
                     match lane.preflight().await {
                         Ok(status) => {
                             ldebug!("H2 lane={} ready host={} status={}", id, host, status);
@@ -625,6 +701,7 @@ impl H2Pool {
         self.lanes.lock().clear();
         self.failed_until.lock().clear();
         self.setup_retry_after.lock().clear();
+        self.strikes.lock().clear();
     }
 
     /// Включился экран: паузы, накопленные во сне, снимаются, а молчавшие
@@ -637,6 +714,12 @@ impl H2Pool {
             lane.retire_if_stale();
         }
     }
+}
+
+/// Пауза после `strikes` провалов подряд: 30 с · 2^(n−1), не больше 10 минут.
+pub fn h2_backoff(strikes: u32) -> Duration {
+    let secs = DOMAIN_COOLDOWN.as_secs().saturating_mul(1u64 << strikes.saturating_sub(1).min(5));
+    Duration::from_secs(secs.min(600))
 }
 
 // ---------------------------------------------------------------------------
