@@ -15,8 +15,8 @@ android {
         // не зависят.
         applicationId = "io.github.koted0.tgwsproxy"
         targetSdk = 35
-        versionCode = 162
-        versionName = "1.6.2"
+        versionCode = 163
+        versionName = "1.6.3"
 
         // Откуда приложение проверяет обновления и куда ведут ссылки
         // "Репозиторий"/"Issues" в разделе "Информация".

@@ -35,7 +35,8 @@ pub const MAX_MESSAGE_LEN: u64 = 16 * 1024 * 1024;
 const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
-// TLS config: InsecureSkipVerify + session cache (как в Go)
+// TLS без проверки — только для пробника Fake TLS (как CERT_NONE в
+// fake_tls.probe_appdata_len оригинала: рукопожатие там не завершается).
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -89,19 +90,87 @@ impl ServerCertVerifier for NoVerify {
 
 use once_cell::sync::Lazy;
 
-// Глобальный TLS-конфиг с session resumption cache (аналог tls.NewLRUClientSessionCache(100))
-static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
-    let mut cfg = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify))
-        .with_no_client_auth();
-    cfg.resumption = rustls::client::Resumption::in_memory_sessions(100);
-    Arc::new(cfg)
+// TLS для WebSocket — как proxy/utils.py::create_ssl_context в оригинале
+// (с 8797796 «Disable SSL switch»): сертификат проверяется по корням Mozilla
+// (у оригинала — certifi, тот же набор). Для domain fronting (SNI
+// sprinthost.ru к IP Telegram) — цепочка без проверки имени
+// (check_hostname=False). Раньше порт проверку не делал вовсе.
+
+static WEBPKI_ROOTS: Lazy<Arc<rustls::RootCertStore>> = Lazy::new(|| {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Arc::new(roots)
 });
 
-// Отдельный контекст для fronting (check_hostname=False в оригинале).
-// На практике оба контекста NoVerify; разделение сохранено для паритета.
-static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> = Lazy::new(|| TLS_CONFIG.clone());
+/// Проверяет цепочку сертификата, но не имя (check_hostname=False).
+#[derive(Debug)]
+pub(crate) struct ChainOnlyVerifier(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl ServerCertVerifier for ChainOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+/// Конфиг TLS для WebSocket: с проверкой имени или (fronting) только цепочки;
+/// кэш сессий на 100 записей (resumption).
+pub(crate) fn ws_tls_config(roots: Arc<rustls::RootCertStore>, check_hostname: bool) -> Arc<ClientConfig> {
+    let mut cfg = if check_hostname {
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else {
+        let inner = rustls::client::WebPkiServerVerifier::builder(roots)
+            .build()
+            .expect("webpki verifier with Mozilla roots");
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ChainOnlyVerifier(inner)))
+            .with_no_client_auth()
+    };
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(100);
+    Arc::new(cfg)
+}
+
+static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| ws_tls_config(WEBPKI_ROOTS.clone(), true));
+static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> = Lazy::new(|| ws_tls_config(WEBPKI_ROOTS.clone(), false));
 
 // ---------------------------------------------------------------------------
 // DpiStream — TCP-поток, который режет первый пакет для обхода DPI
@@ -541,8 +610,11 @@ impl RawWebSocket {
         // Best-effort close frame + shutdown транспорта.
         let frame = build_frame(OP_CLOSE, &[], true);
         let _ = self.write_frame(&frame, WS_CONTROL_TIMEOUT).await;
-        let mut writer = self.writer.lock().await;
-        let _ = shutdown_match(&mut writer).await;
+        // Как _wait_close в оригинале (2ae590e): молчащий пир с полным буфером
+        // не должен держать закрытие (и сокет) бесконечно.
+        if let Ok(mut writer) = tokio::time::timeout(WS_CONTROL_TIMEOUT, self.writer.lock()).await {
+            let _ = tokio::time::timeout(WS_CONTROL_TIMEOUT, shutdown_match(&mut writer)).await;
+        }
     }
 
     // recv с дедлайном чтения (для bridge).
@@ -1154,6 +1226,78 @@ pub async fn ws_upgrade_plain(conn: TcpStream, domain: &str, path: &str, timeout
 
 #[cfg(test)]
 mod tests {
+
+    /// Как create_ssl_context оригинала: цепочка и имя проверяются, для
+    /// fronting (check_hostname=False) — только цепочка; чужой сертификат не
+    /// проходит ни там, ни там.
+    #[tokio::test]
+    async fn ws_tls_verifies_chain_and_name_like_upstream() {
+        use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(rcgen::DnType::CommonName, "test ca");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["kws2.web.telegram.org".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .unwrap();
+        let rogue_key = rcgen::KeyPair::generate().unwrap();
+        let rogue = rcgen::CertificateParams::new(vec!["kws2.web.telegram.org".to_string()])
+            .unwrap()
+            .self_signed(&rogue_key)
+            .unwrap();
+
+        async fn serve(cert: CertificateDer<'static>, key: Vec<u8>) -> std::net::SocketAddr {
+            let cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)))
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acceptor.accept(tcp).await {
+                            let _ = tls.write_all(b"ok").await;
+                            let _ = tls.shutdown().await;
+                        }
+                    });
+                }
+            });
+            addr
+        }
+        async fn handshake(addr: std::net::SocketAddr, cfg: Arc<ClientConfig>, sni: &str) -> bool {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let name = ServerName::try_from(sni.to_string()).unwrap();
+            match TlsConnector::from(cfg).connect(name, tcp).await {
+                Ok(mut tls) => {
+                    let mut buf = [0u8; 2];
+                    tls.read_exact(&mut buf).await.is_ok() && &buf == b"ok"
+                }
+                Err(_) => false,
+            }
+        }
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let roots = Arc::new(roots);
+        let strict = ws_tls_config(roots.clone(), true);
+        let fronting = ws_tls_config(roots, false);
+        let good = serve(leaf.der().clone(), leaf_key.serialize_der()).await;
+        let bad = serve(rogue.der().clone(), rogue_key.serialize_der()).await;
+
+        assert!(handshake(good, strict.clone(), "kws2.web.telegram.org").await, "valid chain and name");
+        assert!(!handshake(good, strict.clone(), "sprinthost.ru").await, "name is checked without fronting");
+        assert!(handshake(good, fronting.clone(), "sprinthost.ru").await, "fronting checks the chain only");
+        assert!(!handshake(bad, strict, "kws2.web.telegram.org").await, "untrusted certificate");
+        assert!(!handshake(bad, fronting, "sprinthost.ru").await, "untrusted certificate with fronting");
+        // Боевые конфиги с корнями Mozilla собираются.
+        let _ = (TLS_CONFIG.clone(), TLS_CONFIG_FRONTING.clone());
+    }
     use super::*;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
