@@ -1946,7 +1946,17 @@ async fn serve_core<R, W>(
         Some(v) => v,
         None => {
             STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
-            lwarn!("[{}] bad handshake (wrong secret or proto)", label);
+            // Почти всегда это старая запись прокси в Telegram с другим
+            // секретом (например, от прежнего приложения): Telegram стучится
+            // в неё без конца. Подсказка — не чаще раза в минуту.
+            warn_throttled(
+                "bad-handshake",
+                Duration::from_secs(60),
+                &format!(
+                    "[{}] bad handshake (wrong secret or proto): Telegram uses a proxy entry with another secret; remove old 127.0.0.1 entries in Telegram and press «Apply in Telegram»",
+                    label
+                ),
+            );
             drain_bad_handshake(&mut conn_read).await;
             return;
         }

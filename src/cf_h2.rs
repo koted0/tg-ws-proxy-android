@@ -70,6 +70,11 @@ const CLIENT_READ_BUF: usize = 64 * 1024;
 /// Соединение lane без ответов дольше этого после сна телефона считается
 /// подозрительным: при включении экрана новые запросы идут в свежее.
 const LANE_STALE_AFTER: Duration = Duration::from_secs(30);
+/// PING по соединению lane, пока в нём есть запросы: молча умершее
+/// соединение (NAT, DPI) раньше замечалось только по таймауту запроса
+/// (65 с), и все медиа-каналы на нём зависали разом.
+const KEEPALIVE_INTERVAL: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(15) };
+const KEEPALIVE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(10) };
 
 /// Медиа через CF идёт HTTP/2 (proxy/config.py::h2_enabled).
 pub fn h2_enabled() -> bool {
@@ -240,7 +245,7 @@ impl Lane {
 
     async fn open_conn(&self) -> Result<Conn, String> {
         let io = (self.dial)().await?;
-        let (sender, connection) = h2::client::Builder::new()
+        let (sender, mut connection) = h2::client::Builder::new()
             .initial_window_size(STREAM_RECEIVE_WINDOW)
             .initial_connection_window_size(CONNECTION_RECEIVE_WINDOW)
             .max_header_list_size(16 * 1024)
@@ -252,7 +257,8 @@ impl Lane {
         let dead = Arc::new(AtomicBool::new(false));
         let flag = dead.clone();
         let (lane_id, host) = (self.id, self.host.clone());
-        tokio::spawn(async move {
+        let ping_pong = connection.ping_pong();
+        let driver = tokio::spawn(async move {
             let res = connection.await;
             flag.store(true, Ordering::Relaxed);
             match res {
@@ -260,6 +266,15 @@ impl Lane {
                 Err(e) => ldebug!("H2 lane={} conn={} host={} closed: {}", lane_id, id, host, e),
             }
         });
+        if let Some(pp) = ping_pong {
+            tokio::spawn(keepalive(
+                pp,
+                self.requests.clone(),
+                dead.clone(),
+                driver.abort_handle(),
+                format!("lane={} conn={} host={}", self.id, id, self.host),
+            ));
+        }
         ldebug!("H2 lane={} conn={} host={} open", self.id, id, self.host);
         self.last_rx_ms.store(monotonic_ms(), Ordering::Relaxed);
         Ok(Conn { sender, dead, id })
@@ -480,6 +495,42 @@ impl Lane {
         upload.take();
         st.mark_sent();
         response.await
+    }
+}
+
+/// Пока в соединении есть запросы, раз в KEEPALIVE_INTERVAL шлёт PING. Нет
+/// ответа за KEEPALIVE_TIMEOUT — соединение рвётся: h2 завершает его потоки
+/// ошибкой ввода-вывода, и запросы без ответа уходят повтором в новое
+/// соединение. Простаивающее соединение не пингуется (батарея).
+async fn keepalive(
+    mut pp: h2::PingPong,
+    requests: Arc<Semaphore>,
+    dead: Arc<AtomicBool>,
+    driver: AbortHandle,
+    what: String,
+) {
+    loop {
+        tokio::time::sleep(KEEPALIVE_INTERVAL).await;
+        if dead.load(Ordering::Relaxed) || driver.is_finished() {
+            return;
+        }
+        if requests.available_permits() >= MAX_LANE_REQUESTS {
+            continue;
+        }
+        match tokio::time::timeout(KEEPALIVE_TIMEOUT, pp.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return,
+            Err(_) => {
+                lwarn!(
+                    "H2 {}: no PING reply in {:.0}s, dropping the connection",
+                    what,
+                    KEEPALIVE_TIMEOUT.as_secs_f64()
+                );
+                dead.store(true, Ordering::Relaxed);
+                driver.abort();
+                return;
+            }
+        }
     }
 }
 

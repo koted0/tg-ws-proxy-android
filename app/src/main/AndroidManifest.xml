@@ -42,24 +42,21 @@
         android:theme="@style/Theme.TGWSPROXY"
         tools:targetApi="33">
         
+        <!-- singleTask: один экземпляр — и из лаунчера, и по долгому нажатию на
+             плитку быстрых настроек (QS_TILE_PREFERENCES ведёт сюда напрямую).
+             Раньше плитка открывала невидимый трамплин (Theme.NoDisplay),
+             который сразу закрывался; на части прошивок анимация запуска из
+             шторки застревала на нём, и оставался чёрный экран. -->
         <activity
             android:name="com.amurcanov.tgwsproxy.MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize"
             android:theme="@style/Theme.TGWSPROXY">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
-
-        <activity
-            android:name="com.amurcanov.tgwsproxy.ProxyTilePreferencesActivity"
-            android:exported="true"
-            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
-            android:noHistory="true"
-            android:excludeFromRecents="true"
-            android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
                 <category android:name="android.intent.category.DEFAULT" />
