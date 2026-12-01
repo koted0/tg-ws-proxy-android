@@ -287,6 +287,12 @@ fn start_bridge(lane: Arc<Lane>, proto: u32) -> (Client, tokio::task::JoinHandle
 }
 
 #[test]
+fn h2_backoff_doubles_up_to_ten_minutes() {
+    let secs: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 40].iter().map(|n| h2_backoff(*n).as_secs()).collect();
+    assert_eq!(secs, vec![30, 60, 120, 240, 480, 600, 600, 600]);
+}
+
+#[test]
 fn reply_framing_matches_native_transports() {
     let body = vec![7u8; 8];
     assert_eq!(encode_reply(&body, PROTO_TAG_ABRIDGED)[0], 2);

@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "tgwsproxy"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "android_logger",
  "base64",

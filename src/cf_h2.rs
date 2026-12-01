@@ -515,6 +515,8 @@ pub struct H2Pool {
     host_locks: SyncMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     failed_until: SyncMutex<HashMap<String, Instant>>,
     setup_retry_after: SyncMutex<HashMap<i32, Instant>>,
+    /// Провалы подряд по DC: пауза растёт 30 с -> 10 мин, успех сбрасывает.
+    strikes: SyncMutex<HashMap<i32, u32>>,
     next_lane: AtomicU64,
     next_channel: AtomicU64,
     generation: AtomicU64,
@@ -533,25 +535,47 @@ impl H2Pool {
         {
             return None;
         }
-        match tokio::time::timeout(SETUP_TIMEOUT, self.open_inner(dc, label)).await {
-            Ok(channel) => channel,
+        let mut tried = false;
+        let result = tokio::time::timeout(SETUP_TIMEOUT, self.open_inner(dc, label, &mut tried)).await;
+        match result {
+            Ok(Some(channel)) => {
+                self.strikes.lock().remove(&dc);
+                Some(channel)
+            }
+            // Ни один домен не пробовали (все на паузе) — паузу не наращиваем.
+            Ok(None) if !tried => None,
+            Ok(None) => {
+                self.back_off(dc, label, "no CF domain answered over HTTP/2");
+                None
+            }
             Err(_) => {
-                self.setup_retry_after
-                    .lock()
-                    .insert(dc, Instant::now() + DOMAIN_COOLDOWN);
                 STATS.h2_errors.fetch_add(1, Ordering::Relaxed);
-                lwarn!(
-                    "[{}] H2 DC{} setup timed out; using WS for {:.0}s",
-                    label,
-                    dc,
-                    DOMAIN_COOLDOWN.as_secs_f64()
-                );
+                self.back_off(dc, label, "setup timed out");
                 None
             }
         }
     }
 
-    async fn open_inner(&self, dc: i32, label: &str) -> Option<Channel> {
+    /// Пауза HTTP/2 для DC после провала: 30 с, 60 с, … до 10 минут.
+    fn back_off(&self, dc: i32, label: &str, why: &str) {
+        let strikes = {
+            let mut map = self.strikes.lock();
+            let n = map.entry(dc).or_insert(0);
+            *n = n.saturating_add(1);
+            *n
+        };
+        let delay = h2_backoff(strikes);
+        self.setup_retry_after.lock().insert(dc, Instant::now() + delay);
+        lwarn!(
+            "[{}] H2 DC{} media: {}; using WS for {:.0}s",
+            label,
+            dc,
+            why,
+            delay.as_secs_f64()
+        );
+    }
+
+    async fn open_inner(&self, dc: i32, label: &str, tried: &mut bool) -> Option<Channel> {
         if !DC_DEFAULT_IPS.contains_key(&dc) {
             lwarn!("[{}] H2 unsupported DC{} -> existing WS route", label, dc);
             return None;
@@ -581,6 +605,7 @@ impl H2Pool {
                 None => {
                     let id = self.next_lane.fetch_add(1, Ordering::Relaxed) + 1;
                     let lane = Arc::new(Lane::new(&host, id, cf_dialer(host.clone())));
+                    *tried = true;
                     match lane.preflight().await {
                         Ok(status) => {
                             ldebug!("H2 lane={} ready host={} status={}", id, host, status);
@@ -625,6 +650,7 @@ impl H2Pool {
         self.lanes.lock().clear();
         self.failed_until.lock().clear();
         self.setup_retry_after.lock().clear();
+        self.strikes.lock().clear();
     }
 
     /// Включился экран: паузы, накопленные во сне, снимаются, а молчавшие
@@ -637,6 +663,12 @@ impl H2Pool {
             lane.retire_if_stale();
         }
     }
+}
+
+/// Пауза после `strikes` провалов подряд: 30 с · 2^(n−1), не больше 10 минут.
+pub fn h2_backoff(strikes: u32) -> Duration {
+    let secs = DOMAIN_COOLDOWN.as_secs().saturating_mul(1u64 << strikes.saturating_sub(1).min(5));
+    Duration::from_secs(secs.min(600))
 }
 
 // ---------------------------------------------------------------------------
